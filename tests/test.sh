@@ -137,7 +137,7 @@ start_shell() {
   local home=$1 path=${2:-$PATH} missing
 
   HOME=$home PATH=$path bash -i -c '
-    echo "functions: $(type -t path_prepend) $(type -t coppit-update) $(type -t dlmp3) $(type -t dirsize)"
+    echo "functions: $(type -t path_prepend) $(type -t shellkit-update) $(type -t dlmp3) $(type -t dirsize)"
     echo "lesspipe-sniff: $(command -v lesspipe-sniff)"
     echo "inputrc: $INPUTRC"
     echo "bat: $(command -v bat)"
@@ -164,17 +164,17 @@ start_shell() {
 test_fresh_install() {
   local home dir
   home=$(new_home fresh)
-  dir=$home/.local/share/coppit
+  dir=$home/.local/share/shellkit
 
   fetch "$RAW_URL" | HOME=$home PATH=$WORK/shims:$WORK/nogit bash > "$home/install.out" 2>&1
   check "tarball install without git" test -f "$dir/bashrc.common" -a ! -d "$dir/.git"
   check "commands are executable" test -x "$dir/bin/lesspipe-sniff" -a -x "$dir/bin/mergedirs"
-  check "~/.bashrc loads the setup" grep -q 'coppit/shellkit' "$home/.bashrc"
+  check "~/.bashrc loads the setup" grep -q '^unset _shellkit' "$home/.bashrc"
   check "~/.bash_profile loads ~/.bashrc" grep -q bashrc "$home/.bash_profile"
   check "vimrc is linked" test "$(readlink "$home/.config/vim/vimrc")" = "$dir/vim/vimrc"
 
   # A fresh stamp keeps the shell from updating from the real GitHub in the background
-  mkdir -p "$home/.cache" && touch "$home/.cache/coppit-updated"
+  mkdir -p "$home/.cache" && touch "$home/.cache/shellkit-updated"
   start_shell "$home"
 
   check "shell starts without errors" test ! -s "$home/errors"
@@ -197,7 +197,7 @@ test_fresh_install() {
 test_git_updates() {
   local home dir
   home=$WORK/homes/fresh
-  dir=$home/.local/share/coppit
+  dir=$home/.local/share/shellkit
 
   HOME=$home bash "$dir/install.sh" --update > "$home/update.out" 2>&1
   check "update with git turns the install into a clone" test -d "$dir/.git"
@@ -217,30 +217,31 @@ test_first_shell_installs() {
   home=$(new_home first-shell)
   cp "$REPO/bashrc.template" "$home/.bashrc"
 
-  mkdir -p "$home/.cache" && touch "$home/.cache/coppit-updated"
+  mkdir -p "$home/.cache" && touch "$home/.cache/shellkit-updated"
   start_shell "$home" "$WORK/shims:$PATH"
 
-  check "first shell installs the setup" test -f "$home/.local/share/coppit/bashrc.common"
+  check "first shell installs the setup" test -f "$home/.local/share/shellkit/bashrc.common"
   check "first shell loads the setup" grep -q '^functions: function function' "$home/report"
 }
 
 #-----------------------------------------------------------------------------------------------------------------------
 
-# Installing over a ~/.bashrc from the Google Drive days keeps its host-specific settings, and rerunning changes nothing
+# Installing over a ~/.bashrc from an older version of the setup keeps its host-specific settings, and rerunning
+# changes nothing
 test_old_bashrc() {
   local home before
   home=$(new_home old-bashrc)
   cp "$REPO/tests/old.bashrc" "$home/.bashrc"
 
   fetch "$RAW_URL" | HOME=$home PATH=$WORK/shims:$PATH bash > "$home/install.out" 2>&1
-  check "old ~/.bashrc loads the new setup" grep -q 'coppit/shellkit' "$home/.bashrc"
-  check "old ~/.bashrc drops the Drive download" eval "! grep -q tiny.cc '$home/.bashrc'"
+  check "old ~/.bashrc loads the new setup" grep -q '^unset _shellkit' "$home/.bashrc"
+  check "old ~/.bashrc drops the old shared section" eval "! grep -q example.com '$home/.bashrc'"
   check "old ~/.bashrc keeps host settings" grep -q '^alias host-specific=' "$home/.bashrc"
   check "old ~/.bashrc keeps HOSTNAME" grep -qx 'export HOSTNAME=oldhost' "$home/.bashrc"
   check "old ~/.bashrc is valid bash" bash -n "$home/.bashrc"
 
   before=$(cat "$home/.bashrc")
-  HOME=$home PATH=$WORK/shims:$PATH bash "$home/.local/share/coppit/install.sh" > /dev/null 2>&1
+  HOME=$home PATH=$WORK/shims:$PATH bash "$home/.local/share/shellkit/install.sh" > /dev/null 2>&1
   check "rerunning the install changes nothing" test "$(cat "$home/.bashrc")" = "$before"
 }
 
@@ -253,7 +254,7 @@ test_other_bashrc() {
   echo 'alias mine=true' > "$home/.bashrc"
 
   fetch "$RAW_URL" | HOME=$home PATH=$WORK/shims:$PATH bash > "$home/install.out" 2>&1
-  check "other ~/.bashrc is moved aside" grep -q '^alias mine=true' "$home/.bashrc.pre-coppit"
+  check "other ~/.bashrc is moved aside" grep -q '^alias mine=true' "$home/.bashrc.pre-shellkit"
   check "other ~/.bashrc is replaced by the template" cmp -s "$REPO/bashrc.template" "$home/.bashrc"
 }
 

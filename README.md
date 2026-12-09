@@ -14,15 +14,19 @@ On a host without curl:
 wget -qO- https://raw.githubusercontent.com/coppit/shellkit/main/install.sh | bash
 ```
 
-This puts the setup in `~/.local/share/coppit` and makes `~/.bashrc` load it. A `~/.bashrc` from the old Google Drive
-setup keeps its host-specific settings. Any other `~/.bashrc` is moved to `~/.bashrc.pre-coppit`, so copy anything
-host-specific from it to the end of the new one. Running the command again is harmless.
+This puts the setup in `~/.local/share/shellkit` and makes `~/.bashrc` load it. A `~/.bashrc` from an older version of
+this setup gets the current shared section and keeps everything else. Any other `~/.bashrc` is moved to
+`~/.bashrc.pre-shellkit`, so copy anything host-specific from it to the end of the new one. Running the command again
+is harmless.
 
 The setup uses git when it's installed, and otherwise downloads a tarball. Interactive shells check for updates once a
-day in the background. Run `coppit-update` to update right away.
+day in the background. Run `shellkit-update` to update right away.
 
-To make a change, edit a clone of this repository and push. Don't edit `~/.local/share/coppit`, because updates
+To make a change, edit a clone of this repository and push. Don't edit `~/.local/share/shellkit`, because updates
 replace it.
+
+To make your own version, fork this repository, and change `REPO` in `install.sh` and the URL in `bashrc.template` and
+in the commands above to point at your fork.
 
 ## What a host needs
 
@@ -102,7 +106,7 @@ for host-specific settings.
 - `python_profile [OPTIONS] SCRIPT [ARGS...]` profiles a Python program by sampling its threads' stacks, and reports
   time per function, per line, per package, or as call trees. Results are cached, so trying another report doesn't
   re-run the program.
-- `coppit-update` updates this setup now.
+- `shellkit-update` updates this setup now.
 
 ## Shell functions
 

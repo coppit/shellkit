@@ -1,7 +1,7 @@
 "=======================================================================================================================
 "
-" The source of truth is https://github.com/coppit/shellkit. Each host links ~/.config/vim/vimrc to its copy in
-" ~/.local/share/coppit. Vim only looks there in version 9.1.0327 and later; older versions don't load this file at all.
+" The source of truth is shellkit's git repository. Each host links ~/.config/vim/vimrc to its copy in
+" ~/.local/share/shellkit. Vim only looks there in version 9.1.0327 and later; older versions don't load this file at all.
 "
 "=======================================================================================================================
 
