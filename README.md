@@ -66,7 +66,13 @@ curl -fsSL https://raw.githubusercontent.com/coppit/shellkit/main/install-tools.
 This installs everything above with Homebrew on macOS, plus osxphotos (exporting from Photos) with pipx. On Linux it
 uses apt-get or dnf, asking for sudo. lesspipe.sh, scc and glow come from GitHub when the package manager doesn't have
 them, and so do bat and hexyl on hosts without a package manager, such as Unraid. Those go in `~/.local/bin`. It
-makes Homebrew's bash your login shell on macOS. Running it again is harmless.
+makes Homebrew's bash your login shell on macOS. Running it again installs only what's missing.
+
+To upgrade the tools as well, including the ones from GitHub and osxphotos:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/coppit/shellkit/main/install-tools.sh | bash -s -- --upgrade
+```
 
 ## Host `.bashrc`
 

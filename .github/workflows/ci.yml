@@ -56,6 +56,12 @@ jobs:
           for tool in bat hexyl lesspipe.sh scc glow; do
             command -v "$tool" || { echo "missing: $tool"; exit 1; }
           done
+      - name: Upgrade tools
+        shell: bash
+        run: |
+          export PATH=$HOME/.local/bin:$PATH
+          ./install-tools.sh --upgrade 2>&1 | tee upgrade.log
+          test "$(grep -c '^install-tools: Installed ' upgrade.log)" -eq 5
       # Unraid has curl, but this image only has wget, so this also covers installing with wget
       - name: Test
         shell: bash

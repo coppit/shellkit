@@ -4,10 +4,15 @@
 # install-tools.sh: install the tools this shell setup uses. It's safe to run any number of times.
 #
 #   curl -fsSL https://raw.githubusercontent.com/coppit/shellkit/main/install-tools.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/coppit/shellkit/main/install-tools.sh | bash -s -- --upgrade
 #
 # Uses Homebrew on macOS, and apt-get or dnf on Linux, asking for sudo when it isn't run as root. Tools that a host's
 # package manager lacks, or every tool on a host without one (Slackware, Unraid), come from their GitHub releases
 # instead, and go in BIN_DIR. On macOS it also installs osxphotos with pipx, and makes Homebrew's bash the login shell.
+#
+# Without --upgrade, tools that are already installed are left alone. With it, they're upgraded to their newest
+# versions too: with Homebrew, pipx and dnf, and by downloading again the ones in BIN_DIR. (apt-get always installs the
+# newest version.)
 #
 ########################################################################################################################
 
@@ -34,6 +39,11 @@ RELEASE_TOOLS=(
 
 # lesspipe.sh is a single script, so it comes straight from the repository
 LESSPIPE_URL=https://raw.githubusercontent.com/wofr06/lesspipe/master/lesspipe.sh
+
+#-----------------------------------------------------------------------------------------------------------------------
+
+# 1 when run with --upgrade
+upgrade=0
 
 #-----------------------------------------------------------------------------------------------------------------------
 
@@ -75,8 +85,15 @@ install_with_brew() {
   brew install "${BREW_FORMULAE[@]}" < /dev/null || say "Some Homebrew formulae failed to install"
   brew install --cask "${BREW_CASKS[@]}" < /dev/null || say "Some Homebrew casks failed to install"
 
+  if (( upgrade )); then
+    brew upgrade "${BREW_FORMULAE[@]}" < /dev/null || say "Some Homebrew formulae failed to upgrade"
+    brew upgrade --cask "${BREW_CASKS[@]}" < /dev/null || say "Some Homebrew casks failed to upgrade"
+  fi
+
   if ! command -v osxphotos >/dev/null; then
     pipx install osxphotos < /dev/null || say "Could not install osxphotos"
+  elif (( upgrade )); then
+    pipx upgrade osxphotos < /dev/null || say "Could not upgrade osxphotos"
   fi
 
   use_brew_bash
@@ -146,11 +163,19 @@ install_from_release() {
 
 #-----------------------------------------------------------------------------------------------------------------------
 
+# needs_download COMMAND: true if COMMAND is missing, or if it's one of ours in BIN_DIR and this run upgrades
+needs_download() {
+  command -v "$1" >/dev/null || return 0
+  (( upgrade )) && [[ -x $BIN_DIR/$1 ]]
+}
+
+#-----------------------------------------------------------------------------------------------------------------------
+
 # Tools that the package manager didn't provide
 install_missing_from_github() {
   local tool name repo pattern
 
-  if ! command -v lesspipe.sh >/dev/null; then
+  if needs_download lesspipe.sh; then
     mkdir -p "$BIN_DIR" &&
       download "$LESSPIPE_URL" > "$BIN_DIR/lesspipe.sh.new" &&
       chmod 755 "$BIN_DIR/lesspipe.sh.new" &&
@@ -163,8 +188,11 @@ install_missing_from_github() {
     read -r name repo pattern <<< "$tool"
 
     # Debian and Ubuntu install bat as batcat
-    command -v "$name" >/dev/null && continue
+    needs_download "$name" || continue
     [[ $name == bat ]] && command -v batcat >/dev/null && continue
+
+    # A script in BIN_DIR is a wrapper someone wrote, such as Unraid's docker wrapper for glow, not a release binary
+    [[ -f $BIN_DIR/$name && $(head -c 2 "$BIN_DIR/$name") == '#!' ]] && continue
 
     install_from_release "$name" "$repo" "$pattern"
   done
@@ -195,6 +223,12 @@ report() {
 # Everything runs from here, so that bash has read the whole script before it starts. That matters when it's piped into
 # bash.
 main() {
+  case $1 in
+    '') ;;
+    --upgrade) upgrade=1 ;;
+    *) say "Usage: install-tools.sh [--upgrade]"; exit 1 ;;
+  esac
+
   if [[ $(uname) == Darwin ]]; then
     install_with_brew
   elif command -v apt-get >/dev/null; then
@@ -203,6 +237,7 @@ main() {
       say "Some packages failed to install"
   elif command -v dnf >/dev/null; then
     as_root dnf install -y -q "${DNF_PACKAGES[@]}" || say "Some packages failed to install"
+    (( upgrade )) && { as_root dnf upgrade -y -q "${DNF_PACKAGES[@]}" || say "Some packages failed to upgrade"; }
   else
     say "No package manager that this script knows, so tools come from GitHub only"
   fi
