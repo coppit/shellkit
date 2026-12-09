@@ -40,6 +40,11 @@ jobs:
       image: aclemons/slackware:15.0
     steps:
       - uses: actions/checkout@v7
+      - name: Debug wget
+        shell: bash
+        run: |
+          wget -O /dev/null https://api.github.com/ 2>&1 | tail -5 || true
+          ls /etc/ssl/certs | head -3; ls -la /etc/ssl/certs/ca-certificates.crt || true
       # With no package manager, the tools come from GitHub releases
       - name: Install tools
         shell: bash
