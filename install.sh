@@ -124,7 +124,7 @@ link() {
 setup() {
   # Only the vimrc is linked, not ~/.config/vim as a whole, so that spell files and anything else Vim writes there stay
   # with the host instead of landing in the repository.
-  link "$DIR/vim/vimrc" "${XDG_CONFIG_HOME:-$HOME/.config}/vim/vimrc"
+  link "$DIR/config/vim/vimrc" "${XDG_CONFIG_HOME:-$HOME/.config}/vim/vimrc"
 
   # Vim prefers ~/.vimrc over ~/.config/vim/vimrc, so move an old one out of the way
   if [[ -f ~/.vimrc && ! -L ~/.vimrc ]]; then
