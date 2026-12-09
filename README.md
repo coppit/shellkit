@@ -59,35 +59,20 @@ macOS, from Xcode).
 
 ### Installing the tools
 
-macOS, with [Homebrew](https://brew.sh):
-
 ```bash
-brew install bash coreutils bat git lesspipe vim hexyl rclone yt-dlp ffmpeg glow scc ncdu && brew install --cask macvim
+curl -fsSL https://raw.githubusercontent.com/coppit/shellkit/main/install-tools.sh | bash
 ```
 
-Then make Homebrew's bash your login shell:
+This installs everything above with Homebrew on macOS, plus osxphotos (exporting from Photos) with pipx. On Linux it
+uses apt-get or dnf, asking for sudo. lesspipe.sh, scc and glow come from GitHub when the package manager doesn't have
+them, and so do bat and hexyl on hosts without a package manager, such as Unraid. Those go in `~/.local/bin`. It
+makes Homebrew's bash your login shell on macOS. Running it again installs only what's missing.
+
+To upgrade the tools as well, including the ones from GitHub and osxphotos:
 
 ```bash
-echo /opt/homebrew/bin/bash | sudo tee -a /etc/shells && chsh -s /opt/homebrew/bin/bash
+curl -fsSL https://raw.githubusercontent.com/coppit/shellkit/main/install-tools.sh | bash -s -- --upgrade
 ```
-
-Debian and Ubuntu:
-
-```bash
-sudo apt-get install bash curl coreutils bat git vim hexyl perl rclone yt-dlp ffmpeg ncdu python3-rich
-```
-
-Fedora:
-
-```bash
-sudo dnf install bat git lesspipe vim-enhanced hexyl perl rclone yt-dlp ffmpeg-free ncdu python3-rich
-```
-
-Debian and Ubuntu don't package lesspipe.sh, so install it from [its GitHub page](https://github.com/wofr06/lesspipe).
-`scc` isn't packaged on Linux either; see [its releases](https://github.com/boyter/scc/releases).
-
-On a Mac, [osxphotos](https://github.com/RhetTbull/osxphotos) is a handy extra for exporting from Photos:
-`pipx install osxphotos`.
 
 ## Host `.bashrc`
 
@@ -132,8 +117,8 @@ for host-specific settings.
 
 ## Other shell settings
 
-- PATH gets this setup's `bin`, Homebrew, and GNU coreutils on macOS. Perl modules come from a local::lib in
-  `~/.local/share/perl5` when it exists.
+- PATH gets this setup's `bin`, `~/.local/bin`, Homebrew, and GNU coreutils on macOS. Perl modules come from a
+  local::lib in `~/.local/share/perl5` when it exists.
 - `bat` is the pager for everything, including git. `less` is case-insensitive, keeps colors and goes through
   `lesspipe-sniff`.
 - `bat` shows files without line numbers, a header or a grid. `glow` wraps Markdown at 120 columns, in its dark style

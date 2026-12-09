@@ -25,8 +25,15 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
-      # macOS's own bash is 3.2, too old for bashrc.common, so the shells under test use Homebrew's
+      # This includes Homebrew's bash. macOS's own bash is 3.2, too old for bashrc.common.
       - name: Install tools
-        run: brew install bash coreutils bat rclone
+        run: ./install-tools.sh
+      - name: Check the tools
+        run: |
+          for tool in bash gls bat git hexyl rclone yt-dlp ffmpeg glow scc ncdu lesspipe.sh osxphotos; do
+            command -v "$tool" || { echo "missing: $tool"; exit 1; }
+          done
+          test -d /Applications/MacVim.app
+          dscl . -read "/Users/$USER" UserShell | grep -q "$(brew --prefix)/bin/bash"
       - name: Test
         run: tests/test.sh
