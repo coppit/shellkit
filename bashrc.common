@@ -1,9 +1,9 @@
 ########################################################################################################################
 #
-# bashrc.common: shared definitions, sourced by each host's ~/.bashrc from ~/.local/share/coppit.
+# bashrc.common: shared definitions, sourced by each host's ~/.bashrc from ~/.local/share/shellkit.
 #
-# The source of truth is https://github.com/coppit/shellkit. Edit a clone and push; interactive shells pull the latest
-# version once a day in the background.
+# The source of truth is this setup's git repository. Edit a clone and push; interactive shells pull the latest version
+# once a day in the background.
 #
 ########################################################################################################################
 
@@ -12,7 +12,7 @@
 # Environment for all shells, including non-interactive ones (scripts, "ssh host cmd")
 
 # Where this file and the rest of the setup are
-COPPIT_DIR=${BASH_SOURCE[0]%/*}
+SHELLKIT_DIR=${BASH_SOURCE[0]%/*}
 
 # Prepend directories to PATH, skipping any that don't exist or are already present, so nested shells don't pile up
 # duplicates. The last argument ends up first.
@@ -27,7 +27,7 @@ path_prepend() {
 # Homebrew. Skipped when already set up by a parent shell.
 [[ -z $HOMEBREW_PREFIX && -x /opt/homebrew/bin/brew ]] && eval "$(/opt/homebrew/bin/brew shellenv)"
 
-path_prepend "$COPPIT_DIR/bin"
+path_prepend "$SHELLKIT_DIR/bin"
 
 # Use coreutils binaries without the "g" prefix on macOS
 if [[ -n $HOMEBREW_PREFIX && -d $HOMEBREW_PREFIX/opt/coreutils ]]; then
@@ -45,11 +45,14 @@ export PYTHONPYCACHEPREFIX="${XDG_CACHE_HOME:-$HOME/.cache}/pycache"
 #export LESSOPEN='|lesspipe.sh %s'
 export LESSOPEN='|-lesspipe-sniff %s'
 export LESS='-iRMQe -x2'
+export BAT_CONFIG_PATH="$SHELLKIT_DIR/bat/config"
+export GLOW_STYLE="$SHELLKIT_DIR/glow/dark.json"   # glow's dark style without the left margin
+export GLOW_WIDTH=120
 
 # Keep tools' files in ~/.config, ~/.local/share, ~/.local/state and ~/.cache instead of dotfiles in $HOME. These are
 # plain variables, so they're harmless on hosts that lack the tool. The interactive section below creates the folders
 # for the ones that won't create their own.
-export INPUTRC="$COPPIT_DIR/readline/inputrc"                                # readline settings
+export INPUTRC="$SHELLKIT_DIR/readline/inputrc"                              # readline settings
 export LESSHISTFILE="${XDG_STATE_HOME:-$HOME/.local/state}/less/history"     # less search and command history
 export PYTHON_HISTORY="${XDG_STATE_HOME:-$HOME/.local/state}/python/history" # Python REPL history (Python 3.13+)
 export NPM_CONFIG_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/npm"                # npm package cache
@@ -73,14 +76,14 @@ unset _perl5
 #-----------------------------------------------------------------------------------------------------------------------
 
 # Keep the setup up to date: at most once a day, pull the latest version in the background. Failures are silent and
-# leave the existing files alone. coppit-update does the same right away, in the foreground.
+# leave the existing files alone. shellkit-update does the same right away, in the foreground.
 
-coppit-update() { bash "$COPPIT_DIR/install.sh" --update; }
+shellkit-update() { bash "$SHELLKIT_DIR/install.sh" --update; }
 
-_stamp=${XDG_CACHE_HOME:-$HOME/.cache}/coppit-updated
+_stamp=${XDG_CACHE_HOME:-$HOME/.cache}/shellkit-updated
 if [[ -z $(find "$_stamp" -mtime -1 2>/dev/null) ]]; then
   mkdir -p "${_stamp%/*}" && touch "$_stamp"
-  ( coppit-update >/dev/null 2>&1 & )                # Subshell + & = no job-control messages
+  ( shellkit-update >/dev/null 2>&1 & )                # Subshell + & = no job-control messages
 fi
 unset _stamp
 

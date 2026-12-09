@@ -1,0 +1,41 @@
+name: CI
+
+# macOS runs separately, in macos.yml, because its runners are scarce
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  # A new push to a pull request cancels its older run, but runs on main all finish
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ubuntu:
+    name: Ubuntu
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # Ubuntu installs bat as batcat, so this also checks that the setup links bat to it
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bat rclone python3-rich
+      - name: Test
+        run: tests/test.sh
+
+  # Unraid is built on Slackware. Like Unraid, this has no git, so it covers installing and updating from tarballs.
+  slackware:
+    name: Slackware 15.0 (Unraid)
+    runs-on: ubuntu-latest
+    container:
+      image: aclemons/slackware:15.0
+    steps:
+      - uses: actions/checkout@v7
+      # Unraid has curl, but this image only has wget, so this also covers installing with wget
+      - name: Test
+        shell: bash
+        run: ALLOWED_MISSING='bat curl' tests/test.sh

@@ -1,34 +1,35 @@
 #!/usr/bin/env bash
 ########################################################################################################################
 #
-# install.sh: install or update my shell setup in ~/.local/share/coppit, and link it into place. It's safe to run any
-# number of times. A new host needs only:
+# install.sh: install or update this shell setup in ~/.local/share/shellkit, and link it into place. It's safe to run
+# any number of times. A new host needs only:
 #
 #   curl -fsSL https://raw.githubusercontent.com/coppit/shellkit/main/install.sh | bash
 #
-# That also sets up ~/.bashrc to load the setup. A ~/.bashrc that still loads the old copy from Google Drive keeps its
-# host-specific settings; any other ~/.bashrc is moved to ~/.bashrc.pre-coppit and replaced with bashrc.template.
+# That also sets up ~/.bashrc to load the setup. A ~/.bashrc from an older version of this setup gets the current
+# shared section and keeps the rest; any other ~/.bashrc is moved to ~/.bashrc.pre-shellkit and replaced with
+# bashrc.template.
 #
 # With --update, only the files and links are updated, and ~/.bashrc is left alone. bashrc.common runs that once a day
-# in the background, and the coppit-update command runs it on demand.
+# in the background, and the shellkit-update command runs it on demand.
 #
 # Uses git when it's installed, and otherwise downloads a tarball with curl or wget. A tarball install becomes a git
 # clone on the first update after git is installed.
 #
 ########################################################################################################################
 
-# GitHub repository to install from (owner/name)
+# GitHub repository to install from (owner/name). A fork changes this, and the URL in bashrc.template.
 REPO=coppit/shellkit
 
 # Branch to install
 BRANCH=main
 
 # Where to install. Each host's ~/.bashrc sources bashrc.common from here.
-DIR=${XDG_DATA_HOME:-$HOME/.local/share}/coppit
+DIR=${XDG_DATA_HOME:-$HOME/.local/share}/shellkit
 
 #-----------------------------------------------------------------------------------------------------------------------
 
-say() { echo "coppit: $*" >&2; }
+say() { echo "shellkit: $*" >&2; }
 
 #-----------------------------------------------------------------------------------------------------------------------
 
@@ -102,7 +103,7 @@ fetch() {
 
 #-----------------------------------------------------------------------------------------------------------------------
 
-# Make FILE a symlink to TARGET. A file that's in the way is moved to FILE.pre-coppit.
+# Make FILE a symlink to TARGET. A file that's in the way is moved to FILE.pre-shellkit.
 link() {
   local target=$1 file=$2
   [[ -L $file && $(readlink "$file") == "$target" ]] && return
@@ -111,7 +112,7 @@ link() {
   if [[ -L $file ]]; then
     rm -f "$file"
   elif [[ -e $file ]]; then
-    mv -f "$file" "$file.pre-coppit" || return
+    mv -f "$file" "$file.pre-shellkit" || return
   fi
 
   ln -s "$target" "$file"
@@ -127,7 +128,7 @@ setup() {
 
   # Vim prefers ~/.vimrc over ~/.config/vim/vimrc, so move an old one out of the way
   if [[ -f ~/.vimrc && ! -L ~/.vimrc ]]; then
-    mv -f ~/.vimrc ~/.vimrc.pre-coppit
+    mv -f ~/.vimrc ~/.vimrc.pre-shellkit
   fi
 
   # MacVim's command line launchers. Links like these depend on the host, so .gitignore lists them.
@@ -149,18 +150,23 @@ setup() {
 
 #-----------------------------------------------------------------------------------------------------------------------
 
-# Make ~/.bashrc load bashrc.common from DIR
+# Make ~/.bashrc load bashrc.common from DIR. The section from "# Shared definitions" to its "unset _..." line belongs
+# to this setup: it's replaced with bashrc.template's whenever they differ, and everything around it is kept.
 install_bashrc() {
   local rc=$HOME/.bashrc template=$DIR/bashrc.template new=$HOME/.bashrc.new.$$
-  [[ -f $rc ]] && grep -q 'coppit/shellkit' "$rc" && return
 
-  if [[ -f $rc ]] && grep -q '^unset _common' "$rc"; then
-    # A ~/.bashrc made for the Google Drive copy: swap in the new shared section, and keep the rest
+  if [[ -f $rc ]] && grep -q '^# Shared definitions' "$rc" && grep -q '^unset _' "$rc"; then
     awk 'NR == FNR { block = block $0 "\n"; next }
          /^# Shared definitions/ { printf "%s", block; skip = 1 }
          !skip { print }
-         /^unset _common/ { skip = 0 }' \
-        <(sed -n '/^# Shared definitions/,/^unset _coppit/p' "$template") "$rc" > "$new"
+         skip && /^unset _/ { skip = 0 }' \
+        <(sed -n '/^# Shared definitions/,/^unset _/p' "$template") "$rc" > "$new"
+
+    if cmp -s "$new" "$rc"; then
+      rm -f "$new"
+      return
+    fi
+
     bash -n "$new" && mv -f "$new" "$rc" || { rm -f "$new"; say "Could not update $rc"; return 1; }
     say "Updated $rc to load $DIR/bashrc.common"
     return
@@ -169,8 +175,8 @@ install_bashrc() {
   cp "$template" "$new" || return
 
   if [[ -e $rc ]]; then
-    mv -f "$rc" "$rc.pre-coppit" || return
-    say "Moved your old $rc to $rc.pre-coppit. Copy anything host-specific from it to the end of the new one."
+    mv -f "$rc" "$rc.pre-shellkit" || return
+    say "Moved your old $rc to $rc.pre-shellkit. Copy anything host-specific from it to the end of the new one."
   fi
 
   mv -f "$new" "$rc"
@@ -212,6 +218,10 @@ main() {
     --update) update=1 ;;
     *) say "Usage: install.sh [--update]"; exit 1 ;;
   esac
+
+  # Everything here is sourced or run by the user's shells, so others must not be able to change it. Unraid's root
+  # shell has a umask of 0.
+  umask 022
 
   fetch || { say "Could not install or update $DIR"; exit 1; }
   setup

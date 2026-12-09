@@ -14,15 +14,19 @@ On a host without curl:
 wget -qO- https://raw.githubusercontent.com/coppit/shellkit/main/install.sh | bash
 ```
 
-This puts the setup in `~/.local/share/coppit` and makes `~/.bashrc` load it. A `~/.bashrc` from the old Google Drive
-setup keeps its host-specific settings. Any other `~/.bashrc` is moved to `~/.bashrc.pre-coppit`, so copy anything
-host-specific from it to the end of the new one. Running the command again is harmless.
+This puts the setup in `~/.local/share/shellkit` and makes `~/.bashrc` load it. A `~/.bashrc` from an older version of
+this setup gets the current shared section and keeps everything else. Any other `~/.bashrc` is moved to
+`~/.bashrc.pre-shellkit`, so copy anything host-specific from it to the end of the new one. Running the command again
+is harmless.
 
 The setup uses git when it's installed, and otherwise downloads a tarball. Interactive shells check for updates once a
-day in the background. Run `coppit-update` to update right away.
+day in the background. Run `shellkit-update` to update right away.
 
-To make a change, edit a clone of this repository and push. Don't edit `~/.local/share/coppit`, because updates
+To make a change, edit a clone of this repository and push. Don't edit `~/.local/share/shellkit`, because updates
 replace it.
+
+To make your own version, fork this repository, and change `REPO` in `install.sh` and the URL in `bashrc.template` and
+in the commands above to point at your fork.
 
 ## What a host needs
 
@@ -47,6 +51,7 @@ Recommended:
 - Python 3, for `nearest_color` and `python_profile`. `python_profile` also needs the `rich` package
   (`pip install rich`).
 - Homebrew on macOS, which this setup puts on PATH when it's in `/opt/homebrew`
+- [glow](https://github.com/charmbracelet/glow), for reading Markdown in the terminal
 - [MacVim](https://macvim.org) on macOS. The setup adds `mvim` and `mvimdiff` commands when it's installed.
 
 Only some commands need these: `scc` (`count_loc`), `ncdu`, docker (`docker_cleanup`), and `opendiff` (`fdiff` on
@@ -57,7 +62,7 @@ macOS, from Xcode).
 macOS, with [Homebrew](https://brew.sh):
 
 ```bash
-brew install bash coreutils bat git lesspipe vim hexyl rclone yt-dlp ffmpeg scc ncdu && brew install --cask macvim
+brew install bash coreutils bat git lesspipe vim hexyl rclone yt-dlp ffmpeg glow scc ncdu && brew install --cask macvim
 ```
 
 Then make Homebrew's bash your login shell:
@@ -101,7 +106,7 @@ for host-specific settings.
 - `python_profile [OPTIONS] SCRIPT [ARGS...]` profiles a Python program by sampling its threads' stacks, and reports
   time per function, per line, per package, or as call trees. Results are cached, so trying another report doesn't
   re-run the program.
-- `coppit-update` updates this setup now.
+- `shellkit-update` updates this setup now.
 
 ## Shell functions
 
@@ -131,6 +136,8 @@ for host-specific settings.
   `~/.local/share/perl5` when it exists.
 - `bat` is the pager for everything, including git. `less` is case-insensitive, keeps colors and goes through
   `lesspipe-sniff`.
+- `bat` shows files without line numbers, a header or a grid. `glow` wraps Markdown at 120 columns, in its dark style
+  without the left margin.
 - History is shared between shells as soon as each command runs, keeps a million entries with timestamps, and lives
   in `~/.local/state/bash/history`.
 - Ctrl-W deletes back to the previous space or `/`, and treats an escaped space as part of a word.

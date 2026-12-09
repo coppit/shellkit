@@ -5,17 +5,18 @@
 
 #-----------------------------------------------------------------------------------------------------------------------
 
-# Shared definitions from https://github.com/coppit/shellkit. Install them if missing; after that, bashrc.common keeps
-# them up to date.
-_coppit=${XDG_DATA_HOME:-$HOME/.local/share}/coppit
-if [[ ! -f $_coppit/bashrc.common ]]; then
-  echo "Installing $_coppit ..." >&2
-  curl -fsSL --max-time 60 https://raw.githubusercontent.com/coppit/shellkit/main/install.sh | bash -s -- --update
-  [[ -f $_coppit/bashrc.common ]] || echo "WARNING: Could not install $_coppit" >&2
+# Shared definitions from shellkit. Install them if missing; after that, bashrc.common keeps them up to date.
+_shellkit=${XDG_DATA_HOME:-$HOME/.local/share}/shellkit
+if [[ ! -f $_shellkit/bashrc.common ]]; then
+  echo "Installing $_shellkit ..." >&2
+  _url=https://raw.githubusercontent.com/coppit/shellkit/main/install.sh
+  if command -v curl >/dev/null; then curl -fsSL --max-time 60 "$_url"; else wget -qO- --timeout=60 "$_url"; fi |
+    bash -s -- --update
+  [[ -f $_shellkit/bashrc.common ]] || echo "WARNING: Could not install $_shellkit" >&2
 fi
 
-[[ -f $_coppit/bashrc.common ]] && source "$_coppit/bashrc.common"
-unset _coppit
+[[ -f $_shellkit/bashrc.common ]] && source "$_shellkit/bashrc.common"
+unset _shellkit _url
 
 #-----------------------------------------------------------------------------------------------------------------------
 
