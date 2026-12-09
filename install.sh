@@ -213,6 +213,10 @@ main() {
     *) say "Usage: install.sh [--update]"; exit 1 ;;
   esac
 
+  # Everything here is sourced or run by the user's shells, so others must not be able to change it. Unraid's root
+  # shell has a umask of 0.
+  umask 022
+
   fetch || { say "Could not install or update $DIR"; exit 1; }
   setup
 
