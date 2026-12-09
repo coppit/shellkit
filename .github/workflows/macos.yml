@@ -1,0 +1,32 @@
+name: macOS
+
+# macOS runners are scarce on GitHub, so this runs:
+#   - on every push to main
+#   - on a pull request only once it has the "macos" label (add the label to run it; later pushes to the PR run it
+#     again while the label stays)
+#   - by hand from the Actions tab ("Run workflow", pick a branch)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  workflow_dispatch:
+
+concurrency:
+  # A new push to a pull request cancels its older run, but runs on main all finish
+  group: macos-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  macos:
+    name: macOS
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'macos')
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      # macOS's own bash is 3.2, too old for bashrc.common, so the shells under test use Homebrew's
+      - name: Install tools
+        run: brew install bash coreutils bat rclone
+      - name: Test
+        run: tests/test.sh
