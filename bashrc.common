@@ -45,6 +45,9 @@ export PYTHONPYCACHEPREFIX="${XDG_CACHE_HOME:-$HOME/.cache}/pycache"
 #export LESSOPEN='|lesspipe.sh %s'
 export LESSOPEN='|-lesspipe-sniff %s'
 export LESS='-iRMQe -x2'
+export BAT_CONFIG_PATH="$COPPIT_DIR/bat/config"
+export GLOW_STYLE="$COPPIT_DIR/glow/dark.json"   # glow's dark style without the left margin
+export GLOW_WIDTH=120
 
 # Keep tools' files in ~/.config, ~/.local/share, ~/.local/state and ~/.cache instead of dotfiles in $HOME. These are
 # plain variables, so they're harmless on hosts that lack the tool. The interactive section below creates the folders

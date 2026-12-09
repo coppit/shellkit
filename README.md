@@ -47,6 +47,7 @@ Recommended:
 - Python 3, for `nearest_color` and `python_profile`. `python_profile` also needs the `rich` package
   (`pip install rich`).
 - Homebrew on macOS, which this setup puts on PATH when it's in `/opt/homebrew`
+- [glow](https://github.com/charmbracelet/glow), for reading Markdown in the terminal
 - [MacVim](https://macvim.org) on macOS. The setup adds `mvim` and `mvimdiff` commands when it's installed.
 
 Only some commands need these: `scc` (`count_loc`), `ncdu`, docker (`docker_cleanup`), and `opendiff` (`fdiff` on
@@ -57,7 +58,7 @@ macOS, from Xcode).
 macOS, with [Homebrew](https://brew.sh):
 
 ```bash
-brew install bash coreutils bat git lesspipe vim hexyl rclone yt-dlp ffmpeg scc ncdu && brew install --cask macvim
+brew install bash coreutils bat git lesspipe vim hexyl rclone yt-dlp ffmpeg glow scc ncdu && brew install --cask macvim
 ```
 
 Then make Homebrew's bash your login shell:
@@ -131,6 +132,8 @@ for host-specific settings.
   `~/.local/share/perl5` when it exists.
 - `bat` is the pager for everything, including git. `less` is case-insensitive, keeps colors and goes through
   `lesspipe-sniff`.
+- `bat` shows files without line numbers, a header or a grid. `glow` wraps Markdown at 120 columns, in its dark style
+  without the left margin.
 - History is shared between shells as soon as each command runs, keeps a million entries with timestamps, and lives
   in `~/.local/state/bash/history`.
 - Ctrl-W deletes back to the previous space or `/`, and treats an escaped space as part of a word.
