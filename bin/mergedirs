@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Script: mv_merge
+# Description: Move files and directory trees into a destination directory,
+#              merging into folders that already exist there and NEVER
+#              overwriting a file that already exists. rclone does the work.
+#
+# Usage:
+#   mv_merge <source_1> [source_2 ...] <destination>
+#
+#   A source directory SRC ends up at <destination>/$(basename SRC), merged
+#   with whatever is already there. A source file ends up at
+#   <destination>/$(basename file). <destination> is created if needed.
+#
+# How it works:
+#   - Directories: `rclone move --ignore-existing --delete-empty-src-dirs`.
+#     rclone's local backend tries a rename first, so on the same filesystem
+#     files are moved instantly; across filesystems it falls back to copy +
+#     delete. If the target folder does not exist yet, the whole tree is
+#     renamed in one step.
+#   - Files: `rclone moveto`, after checking that the target does not exist.
+#   - Files that already exist in the destination are left in the source and
+#     listed at the end, together with anything rclone failed to move.
+#
+# Exit status: 0 if everything was moved or skipped because it already
+# existed; 1 on a usage error, a missing source, or a failed move.
+# Works on macOS and Linux (needs bash and rclone).
+# ==============================================================================
+
+set -uo pipefail
+
+prog=$(basename "$0")
+
+if [[ $# -lt 2 ]]; then
+    echo "Usage: $prog <source_1> [source_2 ...] <destination>" >&2
+    exit 1
+fi
+
+if ! command -v rclone >/dev/null 2>&1; then
+    echo "$prog: rclone not found in PATH (https://rclone.org/install/)" >&2
+    exit 1
+fi
+
+DEST="${*: -1}"
+SRCS=("${@:1:$#-1}")
+
+# rclone reads "name:path" as a remote. Make every local path unambiguous by
+# making relative paths start with ./
+rpath() {
+    case "$1" in
+        /*|./*|../*) printf '%s' "$1" ;;
+        *)           printf './%s' "$1" ;;
+    esac
+}
+
+# Absolute, symlink-resolved path of an existing directory.
+abs_dir() { (cd "$1" 2>/dev/null && pwd -P); }
+
+# Common rclone flags:
+#   --ignore-existing          never touch a file that exists in the target
+#   --links                    move symlinks as symlinks (default: skipped)
+#   --metadata                 keep mode, owner and xattrs when copying
+#   --create-empty-src-dirs    keep empty folders instead of dropping them
+RCLONE_FLAGS=(--ignore-existing --links --metadata)
+if [[ -t 2 ]]; then
+    RCLONE_FLAGS+=(--progress --stats-one-line)
+fi
+
+if [[ -e "$DEST" && ! -d "$DEST" ]]; then
+    echo "$prog: destination '$DEST' exists and is not a directory" >&2
+    exit 1
+fi
+mkdir -p "$DEST" || exit 1
+DEST_ABS=$(abs_dir "$DEST")
+
+status=0
+skipped=()   # destination already had it
+failed=()    # still in the source for some other reason
+
+for SRC in "${SRCS[@]}"; do
+    # Strip trailing slashes so basename works ("dir/" -> "dir").
+    while [[ "$SRC" == */ && "$SRC" != "/" ]]; do SRC="${SRC%/}"; done
+
+    if [[ ! -e "$SRC" && ! -L "$SRC" ]]; then
+        echo "$prog: source '$SRC' does not exist, skipping" >&2
+        status=1
+        continue
+    fi
+
+    if [[ -d "$SRC" && ! -L "$SRC" ]]; then
+        SRC_ABS=$(abs_dir "$SRC")
+        name=$(basename "$SRC_ABS")
+        TARGET="$DEST_ABS/$name"
+
+        if [[ "$SRC_ABS" == "$TARGET" || "$DEST_ABS/" == "$SRC_ABS/"* ]]; then
+            echo "$prog: cannot move '$SRC' into itself, skipping" >&2
+            status=1
+            continue
+        fi
+        if [[ -e "$TARGET" && ! -d "$TARGET" ]]; then
+            echo "$prog: '$TARGET' exists and is not a directory, skipping '$SRC'" >&2
+            status=1
+            continue
+        fi
+
+        if ! rclone move "${RCLONE_FLAGS[@]}" \
+                --create-empty-src-dirs --delete-empty-src-dirs \
+                "$(rpath "$SRC_ABS")" "$(rpath "$TARGET")"; then
+            status=1
+        fi
+
+        # rclone leaves files it skipped (or failed on) in the source.
+        if [[ -d "$SRC_ABS" ]]; then
+            while IFS= read -r -d '' f; do
+                rel="${f#"$SRC_ABS"/}"
+                if [[ -e "$TARGET/$rel" || -L "$TARGET/$rel" ]]; then
+                    skipped+=("$f")
+                else
+                    failed+=("$f")
+                fi
+            done < <(find "$SRC_ABS" ! -type d -print0)
+            # Remove the source root too if nothing is left in it.
+            find "$SRC_ABS" -depth -type d -empty -exec rmdir {} + 2>/dev/null
+        fi
+    else
+        # Single file (or symlink).
+        name=$(basename "$SRC")
+        TARGET="$DEST_ABS/$name"
+        if [[ -e "$TARGET" || -L "$TARGET" ]]; then
+            skipped+=("$SRC")
+            continue
+        fi
+        if [[ -L "$SRC" ]]; then
+            # A symlink given directly: plain mv moves the link itself.
+            mv "$SRC" "$TARGET" || { status=1; failed+=("$SRC"); }
+            continue
+        fi
+        if ! rclone moveto "${RCLONE_FLAGS[@]}" \
+                "$(rpath "$SRC")" "$(rpath "$TARGET")"; then
+            status=1
+        fi
+        if [[ -e "$SRC" || -L "$SRC" ]]; then
+            failed+=("$SRC")
+        fi
+    fi
+done
+
+if [[ ${#skipped[@]} -gt 0 ]]; then
+    echo "$prog: left ${#skipped[@]} file(s) in place because the destination already has them:" >&2
+    printf '  %s\n' "${skipped[@]}" >&2
+fi
+if [[ ${#failed[@]} -gt 0 ]]; then
+    echo "$prog: ${#failed[@]} file(s) could not be moved:" >&2
+    printf '  %s\n' "${failed[@]}" >&2
+    status=1
+fi
+
+exit $status

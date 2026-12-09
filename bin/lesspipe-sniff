@@ -1,0 +1,404 @@
+#!/usr/bin/env bash
+# lesspipe-sniff — content-sniffing front end for lesspipe.sh
+#
+# For piped input (less -), peeks at the start of the stream and guesses a
+# file type the way vim does: from content, not names. On a match it saves
+# the stream as a temp file with that extension (stdin.eml, ...) and hands
+# it to lesspipe.sh, so LESSCOLORIZER, LESS_MAXSIZE_COLOR, colorizer choice
+# and language naming all work exactly as for a real file of that type.
+# Named files and unrecognized streams go to lesspipe.sh unchanged, except
+# opaque binaries (executables, object files, libraries, raw "data"), which
+# are shown as a hex dump with an ASCII column instead of lesspipe.sh's
+# "strings" output. "less file::" still shows the raw bytes.
+#
+# Install:
+#   export LESSOPEN='|-lesspipe-sniff %s'     # note the "|-": also filter stdin
+#
+# Honors (same meaning as in lesspipe.sh):
+#   LESS_MAXSIZE_COLOR  streams this size or larger are not colorized
+#                       (default 200000); they are never fully buffered
+#   LESSCOLORIZER       passed through to lesspipe.sh
+# Own settings:
+#   SNIFF_LESSPIPE   path to lesspipe.sh        (default: lesspipe.sh in PATH)
+#   SNIFF_BYTES      bytes to peek at           (default: 8192)
+#   SNIFF_LINES      lines handed to detectors  (default: 60)
+#   SNIFF_WAIT       unrecognized input: seconds to wait for the stream to
+#                    end so lesspipe.sh can sniff it; a full page of text
+#                    ends the wait too (default 0.5; 0 = don't wait)
+#   SNIFF_COLOR_WAIT recognized input: seconds to wait for the whole stream
+#                    before giving up on color (default 5; 0 = no limit)
+#   SNIFF_PAGE_LINES page height for SNIFF_WAIT (default: terminal rows)
+#   SNIFF_HEX=0      leave binaries to lesspipe.sh ("strings" output)
+#                    Otherwise binaries are shown with hexyl (full terminal
+#                    width), else xxd, else just a one-line notice.
+#   SNIFF_DEBUG=1    report the decision on stderr
+#
+# Needs bash 4 or later ("read -t 0").
+#
+# Adding a file type: write a detect_<name> function that reads the sample
+# from $SNIFF_SAMPLE (text, NULs removed) and, on a match, prints a file
+# extension (no dot) and returns 0. Then add it to DETECTORS. The first
+# match wins. Use the extension a file of that type would normally have;
+# lesspipe.sh translates it for whichever colorizer is in use.
+
+DETECTORS=(
+    detect_email
+    # detect_diff
+)
+
+# ---------------------------------------------------------------- detectors
+
+# mbox ("From addr date" separator, as grepmail emits) or a bare RFC 822
+# message: a header block at the top containing at least two well-known
+# mail headers.
+detect_email() {
+    local line first="" known=0 n=0
+    while IFS= read -r line; do
+        line=${line%$'\r'}
+        if [[ -z $first ]]; then
+            [[ -z $line ]] && continue            # skip leading blank lines
+            first=$line
+            if [[ $first =~ ^From\ [^[:space:]]+\  ]]; then
+                echo eml; return 0
+            fi
+        fi
+        [[ -z $line ]] && break                   # end of header block
+        (( ++n > 40 )) && break
+        if [[ $line =~ ^[[:space:]] ]]; then
+            continue                              # folded header continuation
+        elif [[ $line =~ ^[A-Za-z][A-Za-z0-9-]*: ]]; then
+            shopt -s nocasematch
+            [[ $line =~ ^(from|to|cc|subject|date|message-id|received|return-path|mime-version|reply-to|delivered-to|in-reply-to|references|content-type):  ]] && (( known++ ))
+            shopt -u nocasematch
+        else
+            return 1                              # not a header line
+        fi
+    done <<<"$SNIFF_SAMPLE"
+    (( known >= 2 )) && { echo eml; return 0; }
+    return 1
+}
+
+# Example template:
+# detect_diff() {
+#     [[ $SNIFF_SAMPLE =~ (^|$'\n')(diff\ --git\ |---\ .*$'\n'\+\+\+\ ) ]] \
+#         && { echo diff; return 0; }
+#     return 1
+# }
+
+# ---------------------------------------------------------------- plumbing
+
+debug() { [[ -n $SNIFF_DEBUG ]] && echo "lesspipe-sniff: $*" >&2; }
+
+lesspipe=${SNIFF_LESSPIPE:-$(command -v lesspipe.sh)}
+maxsize=${LESS_MAXSIZE_COLOR:-200000}
+
+# With SNIFF_DEBUG, show how we were called and by which processes.
+if [[ -n $SNIFF_DEBUG ]]; then
+    debug "pid $$ called as: $0 $*"
+    debug "lesspipe.sh is: ${lesspipe:-<not found>}"
+    _p=$PPID
+    for _ in 1 2 3 4 5 6; do
+        [[ -z $_p || $_p -le 1 ]] && break
+        debug "  ancestor $(ps -o pid=,ppid=,args= -p "$_p" 2>/dev/null | cut -c1-160)"
+        _p=$(ps -o ppid= -p "$_p" 2>/dev/null | tr -d ' ')
+    done
+fi
+
+# The command line of less, for -R, +F and ":lang" checks.
+# less runs us via "sh -c", so walk a few levels up to find it.
+parent_args=""
+pid=$PPID
+for _ in 1 2 3; do
+    [[ -z $pid || $pid -le 1 ]] && break
+    if [[ $(ps -o comm= -p "$pid" 2>/dev/null) == *less ]]; then
+        parent_args=$(ps -o args= -p "$pid" 2>/dev/null)
+        break
+    fi
+    pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
+done
+
+# Colorizing needs -R / -r; without it there is nothing to gain by sniffing.
+wants_color() {
+    local w
+    for w in $LESS $parent_args; do
+        [[ $w == --raw-control-chars || $w == --RAW-CONTROL-CHARS ]] && return 0
+        [[ $w == --* ]] && continue
+        [[ $w =~ ^-[aABcCdeEfFgGiIJKLmMnNqQsSuUwWX~]*[rR] ]] && return 0
+    done
+    return 1
+}
+
+# ---------------------------------------------------------------- binaries
+
+# is_opaque_binary FILE [NAME]
+# True for binaries that lesspipe.sh has no viewer for (it would fall back
+# to "strings"): executables, object files, libraries, core dumps and
+# unidentified "data". Archives, images, PDFs, office files and the like
+# are left to lesspipe.sh. Only the first line of file(1)'s output counts:
+# universal (multi-architecture) Mach-O files get one line per architecture,
+# which is what trips up lesspipe.sh 2.30. NAME supplies the extension when
+# FILE is a temp file.
+is_opaque_binary() {
+    local f=$1 name=${2:-$1} mime desc
+    [[ $SNIFF_HEX == 0 ]] && return 1
+    mime=$(file -L -b --mime-type -- "$f" 2>/dev/null | head -n 1)
+    case $mime in
+        application/x-mach-binary|application/x-executable|\
+        application/x-pie-executable|application/x-sharedlib|\
+        application/x-object|application/x-coredump|application/x-dosexec|\
+        application/x-msdownload|application/vnd.microsoft.portable-executable)
+            return 0 ;;
+        application/octet-stream)
+            # binary formats lesspipe.sh knows only by extension
+            case ${name##*.} in
+                mat|br|bro|tbr|lz4|lt4|tz4|tlz4|pgp|gpg) return 1 ;;
+            esac
+            desc=$(file -L -b -- "$f" 2>/dev/null | head -n 1)
+            [[ $desc == data ]] && return 0 ;;
+    esac
+    return 1
+}
+
+# term_cols: width of the terminal less is on (our stdout is a pipe).
+term_cols() {
+    local size
+    size=$(stty size 2>/dev/null </dev/tty) && size=${size##* }
+    [[ $size =~ ^[0-9]+$ && $size -gt 0 ]] || size=${COLUMNS:-80}
+    echo "$size"
+}
+
+# hexyl draws a "┊" between 8-byte panels. hexyl_join removes them so each
+# row is one continuous run of bytes, and fixes up the top and bottom border
+# to match. Works with colors on. Row layout: │position│hex│characters│.
+hexyl_join_perl='
+if (/│/) {
+    my @f = split /│/, $_, -1;          # "", position, hex, characters, "\n"
+    if (@f == 5) {
+        $f[2] =~ s/ ((?:\e\[[\d;]*m)*)┊((?:\e\[[\d;]*m)*) / $1$2/g;
+        $f[3] =~ s/┊//g;
+        $_ = join "│", @f;
+    }
+} else {                                # border: drop the panel junctions
+    s/(?<=[┬┴]─{25})[┬┴]─(?=─{24}[┬┴┐┘])//g;
+    s/(?<=[┬┴]─{8})[┬┴](?=─{8}[┬┴┐┘])//g;
+}'
+hexyl_join() { perl -CSD -Mutf8 -pe "$hexyl_join_perl"; }
+
+# hexyl_panels: how many 8-byte panels fit the terminal once joined. A
+# joined row is 13 + 32 * panels columns wide.
+hexyl_panels() {
+    local n=$(( ($(term_cols) - 13) / 32 ))
+    (( n < 1 )) && n=1
+    echo "$n"
+}
+
+# xxd_cols: bytes per xxd row that fit the terminal, a multiple of 8. An
+# xxd row with the default 2-byte groups is 11 + 3.5 * bytes columns wide.
+xxd_cols() {
+    local n=$(( ($(term_cols) - 11) / 28 * 8 ))
+    (( n < 8 )) && n=8
+    (( n > 256 )) && n=256
+    echo "$n"
+}
+
+# hex_view FILE|-  [DESCRIPTION-SOURCE]
+# hexyl if installed (joined panels, full terminal width), else xxd, else
+# only a notice that the input is binary.
+hex_view() {
+    local src=("$1") what viewer=() color=never
+    what=$(file -L -b -- "${2:-$1}" 2>/dev/null | head -n 1)
+    what=${what%%,*}                              # "ELF 64-bit LSB executable"
+    if command -v hexyl >/dev/null; then
+        wants_color && color=always
+        viewer=(hexyl --color="$color" --panels "$(hexyl_panels)")
+    elif command -v xxd >/dev/null; then
+        viewer=(xxd -c "$(xxd_cols)")
+        # Colors need an xxd from 2023 or later (vim 9.1); older ones lack -R.
+        xxd -R always </dev/null >/dev/null 2>&1 && viewer+=(-R always)
+    fi
+    debug "binary ($what), hex view via ${viewer[*]:-<none>}"
+    if (( ! ${#viewer[@]} )); then
+        echo "==> ${what:-binary data}: binary file, not shown (install hexyl or xxd for a hex view)"
+        return
+    fi
+    if [[ -z $LESSQUIET ]]; then
+        if [[ $src == - ]]; then
+            echo "==> ${what:-binary data}: hex dump via ${viewer[0]}"
+        else
+            echo "==> ${what:-binary data}: hex dump via ${viewer[0]} (append :: to the file name for the raw bytes)"
+        fi
+    fi
+    [[ $src == - ]] && src=()
+    if [[ ${viewer[0]} == hexyl ]]; then
+        "${viewer[@]}" "${src[@]}" | hexyl_join
+    else
+        "${viewer[@]}" "${src[@]}"
+    fi
+}
+
+# Named files: lesspipe.sh, except for opaque binaries.
+if [[ $1 != - ]]; then
+    if [[ -f $1 ]] && is_opaque_binary "$1"; then
+        hex_view "$1"; exit
+    fi
+    [[ -n $lesspipe ]] && exec "$lesspipe" "$@"
+    exit 0                                        # no output: less shows the file
+fi
+
+# A less started from inside lesspipe.sh (e.g. bat paging its
+# --list-languages output while lesspipe.sh checks language names) inherits
+# LESSOPEN. That output is not for a person: pass it through untouched.
+# The signature is: our less -> ... -> lesspipe.sh -> an outer less.
+nested_in_lesspipe() {
+    local p=$PPID seen_less=0 seen_lesspipe=0 comm args
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        [[ -z $p || $p -le 1 ]] && return 1
+        comm=$(ps -o comm= -p "$p" 2>/dev/null)
+        args=$(ps -o args= -p "$p" 2>/dev/null)
+        args=${args//lesspipe-sniff/}             # our own "sh -c" wrapper
+        if [[ ${comm##*/} == less ]]; then
+            (( seen_lesspipe )) && { debug "nested inside lesspipe.sh, passing through"; return 0; }
+            seen_less=1
+        elif (( seen_less )) && [[ $args == *lesspipe* ]]; then
+            seen_lesspipe=1
+        fi
+        p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
+    done
+    return 1
+}
+nested_in_lesspipe && exec cat
+
+# Hand the untouched stream to lesspipe.sh (its own |- handling), or to cat.
+passthrough() { [[ -n $lesspipe ]] && exec "$lesspipe" -; exec cat; }
+
+# An explicit "less - :lang" override, or follow mode (+F, which must not
+# be buffered): lesspipe.sh already handles both.
+if [[ " $parent_args " =~ \ [:=][^[:space:]]*\  ]]; then
+    debug "explicit :override, deferring to lesspipe.sh"
+    passthrough
+fi
+if [[ " $parent_args " =~ \ \+F\  ]]; then
+    debug "follow mode, not sniffing"
+    passthrough
+fi
+
+if ! wants_color; then
+    debug "no -R, not sniffing"
+    passthrough
+fi
+
+# Peek: a single read(2) returns as soon as the producer has written
+# something, so slow producers (grepmail on a big mbox) and endless ones
+# don't hang here. Binary-safe: the bytes go to a temp file and are
+# replayed in front of the rest of the stream.
+tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/lesspipe-sniff.XXXXXX") || exec cat
+trap 'rm -rf "$tmpdir"' EXIT
+peek=$tmpdir/peek
+dd bs="${SNIFF_BYTES:-8192}" count=1 of="$peek" 2>/dev/null
+
+replay() { cat "$peek" -; }
+
+# A binary stream (cat /bin/ls | less): hex dump it as it arrives.
+if is_opaque_binary "$peek"; then
+    replay | hex_view - "$peek"
+    exit
+fi
+
+SNIFF_SAMPLE=$(LC_ALL=C tr -d '\0' <"$peek" | head -n "${SNIFF_LINES:-60}")
+
+# Input that is already colored (git, ls --color, ...): leave it alone.
+if [[ $SNIFF_SAMPLE == *$'\e['* ]]; then
+    debug "already contains escape sequences"
+    replay; exit
+fi
+
+ext=""
+for d in "${DETECTORS[@]}"; do
+    if ext=$("$d"); then
+        debug "$d -> .$ext"
+        break
+    fi
+    ext=""
+done
+
+# collect FILE MAXBYTES MAXLINES MAXSECS
+# Appends stdin to FILE without ever blocking on a read: it polls with
+# "read -t 0" and copies only what is already in the pipe. Stops at end of
+# input (returns 0), or returns 1 once FILE reaches MAXBYTES (0 = no limit),
+# MAXLINES lines (0 = no limit) or MAXSECS seconds (0 = no limit). Whatever
+# was collected stays in FILE; the rest is still unread on stdin.
+collect() {
+    local f=$1 maxb=$2 maxl=$3 secs=$4 size before deadline=0
+    if [[ $secs != 0 ]]; then
+        deadline=$(( $(now_us) + $(awk -v s="$secs" 'BEGIN { printf "%d", s * 1000000 }') ))
+    fi
+    size=$(wc -c <"$f")
+    while :; do
+        (( maxb && size >= maxb )) && { debug "collected $size bytes, size limit"; return 1; }
+        (( maxl )) && (( $(wc -l <"$f") >= maxl )) \
+            && { debug "collected a full page ($maxl lines)"; return 1; }
+        (( deadline )) && (( $(now_us) >= deadline )) \
+            && { debug "waited ${secs}s, time limit"; return 1; }
+        if read -t 0; then                        # data (or EOF) is waiting
+            before=$size
+            dd bs=65536 count=1 status=none >>"$f"
+            size=$(wc -c <"$f")
+            (( size == before )) && return 0      # zero-byte read: EOF
+        else
+            sleep 0.05
+        fi
+    done
+}
+
+now_us() {
+    if [[ -n $EPOCHREALTIME ]]; then echo "${EPOCHREALTIME//[!0-9]/}"
+    else echo $(( SECONDS * 1000000 )); fi
+}
+
+page_lines() {
+    local rows
+    [[ -n $SNIFF_PAGE_LINES ]] && { echo "$SNIFF_PAGE_LINES"; return; }
+    rows=$(stty size 2>/dev/null </dev/tty) && rows=${rows%% *}
+    [[ $rows =~ ^[0-9]+$ && $rows -gt 0 ]] || rows=${LINES:-24}
+    echo "$rows"
+}
+
+if [[ -z $lesspipe ]]; then
+    replay; exit
+fi
+
+if [[ -z $ext ]]; then
+    # Unrecognized: lesspipe.sh can still sniff it with file(1), but only
+    # once it has the whole stream. Give it the stream if it ends quickly
+    # and fits on a page; otherwise start showing text straight away.
+    buf=$tmpdir/stdin
+    cp "$peek" "$buf"
+    wait=${SNIFF_WAIT:-0.5}
+    if [[ $wait != 0 ]] && collect "$buf" "$maxsize" "$(page_lines)" "$wait"; then
+        debug "no detector matched, complete stream to lesspipe.sh"
+        "$lesspipe" - <"$buf"
+    else
+        debug "no detector matched, streaming uncolored"
+        cat "$buf" -
+    fi
+    exit
+fi
+
+# Recognized: buffer as stdin.<ext> for lesspipe.sh, which colorizes whole
+# files only. Give up and stream uncolored past LESS_MAXSIZE_COLOR (it
+# would not colorize anyway) or after SNIFF_COLOR_WAIT seconds.
+file=$tmpdir/stdin.$ext
+cp "$peek" "$file"
+if ! collect "$file" "$maxsize" 0 "${SNIFF_COLOR_WAIT:-5}"; then
+    debug "streaming uncolored"
+    cat "$file" -
+    exit
+fi
+
+debug "colorizing via lesspipe.sh as $(basename "$file")"
+# lesspipe.sh writes nothing for some types it leaves to less; since we own
+# the stream, show the buffered text ourselves in that case.
+"$lesspipe" "$file" | {
+    export LC_ALL=C
+    if IFS= read -r -d '' -n 1 c; then printf '%s' "$c"; cat; else cat "$file"; fi
+}
