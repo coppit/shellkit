@@ -214,13 +214,6 @@ test_git_updates() {
 # A host whose ~/.bashrc is bashrc.template but has nothing installed, like Unraid after a reboot
 test_first_shell_installs() {
   local home
-
-  # bashrc.template downloads with curl, which every host needs anyway
-  if [[ ! -x $WORK/shims/curl ]]; then
-    skip "first shell installs the setup (no curl)"
-    return
-  fi
-
   home=$(new_home first-shell)
   cp "$REPO/bashrc.template" "$home/.bashrc"
 

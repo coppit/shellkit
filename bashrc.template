@@ -10,12 +10,14 @@
 _coppit=${XDG_DATA_HOME:-$HOME/.local/share}/coppit
 if [[ ! -f $_coppit/bashrc.common ]]; then
   echo "Installing $_coppit ..." >&2
-  curl -fsSL --max-time 60 https://raw.githubusercontent.com/coppit/shellkit/main/install.sh | bash -s -- --update
+  _url=https://raw.githubusercontent.com/coppit/shellkit/main/install.sh
+  if command -v curl >/dev/null; then curl -fsSL --max-time 60 "$_url"; else wget -qO- --timeout=60 "$_url"; fi |
+    bash -s -- --update
   [[ -f $_coppit/bashrc.common ]] || echo "WARNING: Could not install $_coppit" >&2
 fi
 
 [[ -f $_coppit/bashrc.common ]] && source "$_coppit/bashrc.common"
-unset _coppit
+unset _coppit _url
 
 #-----------------------------------------------------------------------------------------------------------------------
 

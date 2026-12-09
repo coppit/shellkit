@@ -35,13 +35,7 @@ jobs:
       image: aclemons/slackware:15.0
     steps:
       - uses: actions/checkout@v7
-      # Unraid has curl, but this image doesn't, and slackpkg doesn't install dependencies
-      - name: Install curl
-        run: |
-          slackpkg -batch=on -default_answer=y update gpg
-          slackpkg -batch=on -default_answer=y update
-          slackpkg -batch=on -default_answer=y install curl nghttp2 brotli libpsl libidn2 libssh2 cyrus-sasl
-          curl --version
+      # Unraid has curl, but this image only has wget, so this also covers installing with wget
       - name: Test
         shell: bash
-        run: ALLOWED_MISSING=bat tests/test.sh
+        run: ALLOWED_MISSING='bat curl' tests/test.sh
