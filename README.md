@@ -28,7 +28,8 @@ replace it.
 
 Required:
 
-- bash and curl (or wget, for installing)
+- bash 4 or later. macOS ships 3.2, so install Homebrew's `bash` and make it your login shell.
+- curl (or wget, for installing)
 - [bat](https://github.com/sharkdp/bat), the pager for everything
 - GNU `dircolors` and `ls`. On macOS, install Homebrew's `coreutils`, which this setup puts first on PATH without the
   `g` prefix.
@@ -36,9 +37,10 @@ Required:
 Recommended:
 
 - git. On macOS it comes with the Xcode command line tools (`xcode-select --install`).
-- [lesspipe.sh](https://github.com/wofr06/lesspipe), so `less` can show archives, documents and colorized source
+- [lesspipe.sh](https://github.com/wofr06/lesspipe), which `lesspipe-sniff` hands most input to, so `less` can show
+  archives, documents and colorized source
 - Vim 9.1.0327 or later, which reads `~/.config/vim/vimrc`. Older versions ignore it.
-- [hexyl](https://github.com/sharkdp/hexyl), or else a recent `xxd`, for hex dumps of binaries in `less`
+- [hexyl](https://github.com/sharkdp/hexyl) and perl, or else a recent `xxd`, for hex dumps of binaries in `less`
 - [rclone](https://rclone.org), for `mergedirs`
 - Homebrew on macOS, which this setup puts on PATH when it's in `/opt/homebrew`
 
