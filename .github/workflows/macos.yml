@@ -34,5 +34,6 @@ jobs:
             command -v "$tool" || { echo "missing: $tool"; exit 1; }
           done
           test -d /Applications/MacVim.app
+          dscl . -read "/Users/$USER" UserShell | grep -q "$(brew --prefix)/bin/bash"
       - name: Test
         run: tests/test.sh

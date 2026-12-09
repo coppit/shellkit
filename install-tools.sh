@@ -7,7 +7,7 @@
 #
 # Uses Homebrew on macOS, and apt-get or dnf on Linux, asking for sudo when it isn't run as root. Tools that a host's
 # package manager lacks, or every tool on a host without one (Slackware, Unraid), come from their GitHub releases
-# instead, and go in BIN_DIR. On macOS it also installs osxphotos with pipx.
+# instead, and go in BIN_DIR. On macOS it also installs osxphotos with pipx, and makes Homebrew's bash the login shell.
 #
 ########################################################################################################################
 
@@ -75,11 +75,25 @@ install_with_brew() {
   brew install "${BREW_FORMULAE[@]}" < /dev/null || say "Some Homebrew formulae failed to install"
   brew install --cask "${BREW_CASKS[@]}" < /dev/null || say "Some Homebrew casks failed to install"
 
-  if command -v osxphotos >/dev/null; then
-    return
+  if ! command -v osxphotos >/dev/null; then
+    pipx install osxphotos < /dev/null || say "Could not install osxphotos"
   fi
 
-  pipx install osxphotos < /dev/null || say "Could not install osxphotos"
+  use_brew_bash
+}
+
+#-----------------------------------------------------------------------------------------------------------------------
+
+# Make Homebrew's bash the login shell. macOS's own bash is 3.2, too old for bashrc.common.
+use_brew_bash() {
+  local bash current
+  bash=$(brew --prefix)/bin/bash
+  current=$(dscl . -read "/Users/$USER" UserShell 2>/dev/null | sed 's/^UserShell: //')
+  [[ -x $bash && $current != "$bash" ]] || return
+
+  say "Making $bash your login shell. sudo may ask for your password."
+  grep -qxF "$bash" /etc/shells || echo "$bash" | sudo tee -a /etc/shells > /dev/null || return
+  sudo chsh -s "$bash" "$USER" && say "Your login shell is now $bash. Open a new terminal window to use it."
 }
 
 #-----------------------------------------------------------------------------------------------------------------------
@@ -161,12 +175,6 @@ install_missing_from_github() {
 # Advice for what this script can't do itself
 report() {
   local tool missing=()
-
-  # macOS's own bash is 3.2, too old for bashrc.common
-  if [[ $(uname) == Darwin ]] && (( $("$SHELL" -c 'echo "${BASH_VERSINFO[0]:-0}"' 2>/dev/null || echo 0) < 4 )); then
-    say "To make Homebrew's bash your login shell, run:"
-    say "  echo $(brew --prefix)/bin/bash | sudo tee -a /etc/shells && chsh -s $(brew --prefix)/bin/bash"
-  fi
 
   for tool in git rclone yt-dlp ffmpeg perl python3 vim; do
     command -v "$tool" >/dev/null || missing+=("$tool")
