@@ -27,7 +27,7 @@ path_prepend() {
 # Homebrew. Skipped when already set up by a parent shell.
 [[ -z $HOMEBREW_PREFIX && -x /opt/homebrew/bin/brew ]] && eval "$(/opt/homebrew/bin/brew shellenv)"
 
-path_prepend "$COPPIT_DIR/bin" ~/bin
+path_prepend "$COPPIT_DIR/bin"
 
 # Use coreutils binaries without the "g" prefix on macOS
 if [[ -n $HOMEBREW_PREFIX && -d $HOMEBREW_PREFIX/opt/coreutils ]]; then
@@ -164,12 +164,10 @@ kill-runaway() {
 
 #-----------------------------------------------------------------------------------------------------------------------
 
-# Download a mp3
+# Download the audio of each URL as an mp3 in the current folder
 dlmp3() {
   (( $# )) || { echo "Usage: dlmp3 URL [URL ...]" >&2; return 1; }
-  docker run --rm -it -v "$PWD:/downloads" -w /downloads \
-    --entrypoint yt-dlp alexta69/metube \
-    -x --audio-format mp3 --no-playlist -o '%(title)s.%(ext)s' "$@"
+  yt-dlp -x --audio-format mp3 --no-playlist -o '%(title)s.%(ext)s' "$@"
 }
 
 #-----------------------------------------------------------------------------------------------------------------------
@@ -328,5 +326,6 @@ NC="\e[m"               # Color Reset
 
 #-----------------------------------------------------------------------------------------------------------------------
 
-# \[ \] mark the color codes as zero-width, so readline measures the prompt correctly
-PS1="\n\[$Green\][\u@$HOSTNAME] \w\[$NC\]\n$ "
+# \[ \] mark the color codes as zero-width, so readline measures the prompt correctly. Bash sets HOSTNAME to the name
+# the OS reports, unless the host's ~/.bashrc sets it first; the prompt drops any domain from it.
+PS1="\n\[$Green\][\u@${HOSTNAME%%.*}] \w\[$NC\]\n$ "

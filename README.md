@@ -30,9 +30,10 @@ Required:
 
 - bash 4 or later. macOS ships 3.2, so install Homebrew's `bash` and make it your login shell.
 - curl (or wget, for installing)
-- [bat](https://github.com/sharkdp/bat), the pager for everything
-- GNU `dircolors` and `ls`. On macOS, install Homebrew's `coreutils`, which this setup puts first on PATH without the
-  `g` prefix.
+- [bat](https://github.com/sharkdp/bat), the pager for everything. Where it's installed as `batcat` (Debian, Ubuntu),
+  the setup links `bat` to it.
+- GNU `dircolors` and `ls`. On macOS, Homebrew's `coreutils` installs them with a `g` prefix, and this setup puts the
+  unprefixed versions first on PATH.
 
 Recommended:
 
@@ -42,15 +43,51 @@ Recommended:
 - Vim 9.1.0327 or later, which reads `~/.config/vim/vimrc`. Older versions ignore it.
 - [hexyl](https://github.com/sharkdp/hexyl) and perl, or else a recent `xxd`, for hex dumps of binaries in `less`
 - [rclone](https://rclone.org), for `mergedirs`
+- [yt-dlp](https://github.com/yt-dlp/yt-dlp) and ffmpeg, for `dlmp3`
+- Python 3, for `nearest_color` and `python_profile`. `python_profile` also needs the `rich` package
+  (`pip install rich`).
 - Homebrew on macOS, which this setup puts on PATH when it's in `/opt/homebrew`
+- [MacVim](https://macvim.org) on macOS. The setup adds `mvim` and `mvimdiff` commands when it's installed.
 
-Only some commands need these: `scc` (`count_loc`), `ncdu`, docker (`dlmp3`, `docker_cleanup`), and
-`opendiff` (`fdiff` on macOS).
+Only some commands need these: `scc` (`count_loc`), `ncdu`, docker (`docker_cleanup`), and `opendiff` (`fdiff` on
+macOS, from Xcode).
+
+### Installing the tools
+
+macOS, with [Homebrew](https://brew.sh):
+
+```bash
+brew install bash coreutils bat git lesspipe vim hexyl rclone yt-dlp ffmpeg scc ncdu && brew install --cask macvim
+```
+
+Then make Homebrew's bash your login shell:
+
+```bash
+echo /opt/homebrew/bin/bash | sudo tee -a /etc/shells && chsh -s /opt/homebrew/bin/bash
+```
+
+Debian and Ubuntu:
+
+```bash
+sudo apt-get install bash curl coreutils bat git vim hexyl perl rclone yt-dlp ffmpeg ncdu python3-rich
+```
+
+Fedora:
+
+```bash
+sudo dnf install bat git lesspipe vim-enhanced hexyl perl rclone yt-dlp ffmpeg-free ncdu python3-rich
+```
+
+Debian and Ubuntu don't package lesspipe.sh, so install it from [its GitHub page](https://github.com/wofr06/lesspipe).
+`scc` isn't packaged on Linux either; see [its releases](https://github.com/boyter/scc/releases).
+
+On a Mac, [osxphotos](https://github.com/RhetTbull/osxphotos) is a handy extra for exporting from Photos:
+`pipx install osxphotos`.
 
 ## Host `.bashrc`
 
-[bashrc.template](bashrc.template) is what a new host gets. It sets `HOSTNAME` for the prompt, loads the shared
-setup, and leaves a section at the end for host-specific settings.
+[bashrc.template](bashrc.template) is what a new host gets. It loads the shared setup, and leaves a section at the end
+for host-specific settings.
 
 ## Commands
 
@@ -59,6 +96,11 @@ setup, and leaves a section at the end for host-specific settings.
   with `SNIFF_DEBUG=1` to see what it decided, and see the comments at the top for its other settings.
 - `mergedirs SRC... DEST` moves files and folders into DEST, merging into folders that already exist and never
   overwriting a file. It lists what it left behind.
+- `nearest_color COLOR` finds the X11 color names nearest to a color given as hex, RGB or a name, or picked on screen
+  with `--pick`.
+- `python_profile [OPTIONS] SCRIPT [ARGS...]` profiles a Python program by sampling its threads' stacks, and reports
+  time per function, per line, per package, or as call trees. Results are cached, so trying another report doesn't
+  re-run the program.
 - `coppit-update` updates this setup now.
 
 ## Shell functions
@@ -67,7 +109,7 @@ setup, and leaves a section at the end for host-specific settings.
 - `fdiff FILE1 FILE2 [MERGEFILE]` compares two files in a GUI: FileMerge on macOS, and `vim -d` elsewhere.
 - `kill-runaway NAME` kills processes named NAME that use more than 99% CPU over 10 seconds.
 - `fsusage_top [N]` shows which files are hit hardest on disk, from N lines of `fs_usage` (macOS, needs sudo).
-- `dlmp3 URL...` downloads audio as mp3 with yt-dlp, run in docker.
+- `dlmp3 URL...` downloads the audio of each URL as an mp3, with yt-dlp.
 - `locate` searches with Spotlight on macOS.
 - `path_prepend DIR...` adds folders to the front of PATH, skipping missing ones and duplicates.
 
@@ -80,11 +122,12 @@ setup, and leaves a section at the end for host-specific settings.
 - `scp` copies folders and keeps times and modes, quietly.
 - `ncdu` stays on one filesystem.
 - `wget` keeps its HSTS file in `~/.cache`.
-- `docker_cleanup` removes dangling images, and `count_loc` counts lines of code with `scc`.
+- `docker_cleanup` removes dangling docker images.
+- `count_loc` counts lines of code with `scc`.
 
 ## Other shell settings
 
-- PATH gets this setup's `bin`, `~/bin`, Homebrew, and GNU coreutils on macOS. Perl modules come from a local::lib in
+- PATH gets this setup's `bin`, Homebrew, and GNU coreutils on macOS. Perl modules come from a local::lib in
   `~/.local/share/perl5` when it exists.
 - `bat` is the pager for everything, including git. `less` is case-insensitive, keeps colors and goes through
   `lesspipe-sniff`.
@@ -95,7 +138,8 @@ setup, and leaves a section at the end for host-specific settings.
 - Misspelled `cd` folders are corrected, and mail checks are off.
 - Tools that would put dotfiles in `$HOME` (less, Python, npm, Bundler, Keras, Android, libdvdcss, cpanm, wget) use
   `~/.config`, `~/.local/share`, `~/.local/state` and `~/.cache` instead.
-- The prompt is green `[user@host] folder` on its own line, with `$` on the next.
+- The prompt is green `[user@host] folder` on its own line, with `$` on the next. The host is the name the OS reports,
+  without its domain, unless the host's `~/.bashrc` sets `HOSTNAME`.
 
 ## Vim
 

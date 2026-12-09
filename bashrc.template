@@ -1,7 +1,7 @@
 #!/bin/bash
 
-# Set this to something useful
-export HOSTNAME=myhost
+# The name in the prompt. Bash sets it to what the OS reports; uncomment to use another name.
+#export HOSTNAME=myhost
 
 #-----------------------------------------------------------------------------------------------------------------------
 

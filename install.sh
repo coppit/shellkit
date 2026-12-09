@@ -129,6 +129,22 @@ setup() {
   if [[ -f ~/.vimrc && ! -L ~/.vimrc ]]; then
     mv -f ~/.vimrc ~/.vimrc.pre-coppit
   fi
+
+  # MacVim's command line launchers. Links like these depend on the host, so .gitignore lists them.
+  local mvim=/Applications/MacVim.app/Contents/bin/mvim name
+
+  for name in mvim mvimdiff; do
+    if [[ -x $mvim ]]; then
+      link "$mvim" "$DIR/bin/$name"
+    elif [[ -L $DIR/bin/$name ]]; then
+      rm -f "$DIR/bin/$name"
+    fi
+  done
+
+  # Debian and Ubuntu install bat as batcat
+  if ! command -v bat >/dev/null && command -v batcat >/dev/null; then
+    link "$(command -v batcat)" "$DIR/bin/bat"
+  fi
 }
 
 #-----------------------------------------------------------------------------------------------------------------------
@@ -150,7 +166,7 @@ install_bashrc() {
     return
   fi
 
-  sed "s/^export HOSTNAME=.*/export HOSTNAME=$(hostname -s)/" "$template" > "$new" || return
+  cp "$template" "$new" || return
 
   if [[ -e $rc ]]; then
     mv -f "$rc" "$rc.pre-coppit" || return

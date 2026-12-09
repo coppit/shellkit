@@ -1,0 +1,1365 @@
+#!/usr/bin/env python3
+"""Profile a Python program by sampling the stacks of all its threads.
+
+About once a millisecond, a helper thread inside the program records every thread's full call
+stack, with line numbers. It needs no special permissions, adds little overhead, and keeps
+threads apart, so their time is never mixed up. Every report below is computed from these
+samples, so changing the report never re-runs the program.
+
+Reports:
+  (default)        Your functions, ranked by own time. Time in the standard library,
+                   third-party packages and builtins is charged to your function that called
+                   it. Main thread by default; other threads are listed at the end.
+  --lines FUNC     Line-by-line heat map of FUNC, with what each line spends its time in.
+  --callers FUNC   Tree of who calls FUNC.
+  --callees [FUNC] Tree of what FUNC calls; plain --callees for the whole program.
+  --packages       Time per package: your code, each third-party package and each standard
+                   library module, with own time (running its code) and inclusive time
+                   (running it plus everything it calls).
+  --counts         Call counts for your functions. This is a separate run with no timings,
+                   because counting calls would slow down call-heavy code and skew timings.
+
+FUNC is a name like run_ffmpeg, Class.method or threading.Condition.wait, or file.py:line.
+In trees, library frames between your functions are folded into "via ..." notes.
+
+Results are cached. The program is re-run only if its arguments change, or if the script or
+any module it imported changed on disk. On a cache hit, the program's own output is not shown
+again. Interrupted runs (Ctrl-C) are cached too; a cache hit says the profile is partial.
+
+Examples:
+  python_profile myscript.py arg1 arg2
+  python_profile --lines consume myscript.py arg1
+  python_profile --callees --thread all -m mypkg.cli --verbose
+"""
+
+import argparse
+import ast
+import hashlib
+import io
+import json
+import linecache
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import sysconfig
+import tempfile
+from collections import Counter, defaultdict
+from datetime import datetime
+from pathlib import Path
+
+CACHE_VERSION = "4"
+CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "python_profile"
+
+# --------------------------------------------------------------------------------------------
+# The runner: started as the profiled process. It starts the sampler (or the call counter),
+# runs the program like `python script.py`, `python -m mod` or `python -c code` would, and at
+# exit writes the results plus a list of every module the program loaded (for the cache).
+
+RUNNER = r'''
+import atexit, json, os, runpy, signal, sys, sysconfig, threading, time, traceback
+
+RUNNER_FILE = os.path.abspath(__file__)
+
+
+def frame_table():
+    """Collects (file, qualname, first line) triples into a table, deduplicating them."""
+    index, rows = {}, []
+    def add(code):
+        key = (code.co_filename, getattr(code, "co_qualname", code.co_name), code.co_firstlineno)
+        i = index.get(key)
+        if i is None:
+            i = index[key] = len(rows)
+            rows.append(list(key))
+        return i
+    return add, rows
+
+
+class Sampler:
+    def __init__(self, interval):
+        self.interval = interval
+        self.stacks = {}          # (thread id, ((code, line), ...) innermost first) -> seconds
+        self.names = {}
+        self.samples = 0
+        self.stopping = False
+
+    def start(self):
+        self.old_switch = sys.getswitchinterval()
+        # Let the sampler get the GIL about as often as it wants to sample.
+        sys.setswitchinterval(min(self.old_switch, self.interval))
+        self.thread = threading.Thread(target=self.run, name="python_profile sampler",
+                                       daemon=True)
+        self.thread.start()
+
+    def run(self):
+        me = threading.get_ident()
+        current_frames, perf, sleep = sys._current_frames, time.perf_counter, time.sleep
+        stacks, names = self.stacks, self.names
+        last = perf()
+        while not self.stopping:
+            sleep(self.interval)
+            now = perf()
+            dt, last = now - last, now     # each sample stands for the time since the last one
+            for tid, f in current_frames().items():
+                if tid == me:
+                    continue
+                key = []
+                while f is not None:
+                    key.append((f.f_code, f.f_lineno or 0))
+                    f = f.f_back
+                k = (tid, tuple(key))
+                stacks[k] = stacks.get(k, 0.0) + dt
+                if tid not in names:
+                    names.update((t.ident, t.name) for t in threading.enumerate())
+            self.samples += 1
+
+    def stop(self):
+        self.stopping = True
+        self.thread.join(1)
+        sys.setswitchinterval(self.old_switch)
+
+    def result(self):
+        add, frames = frame_table()
+        skip = {RUNNER_FILE, os.path.abspath(runpy.__file__), "<frozen runpy>"}
+        main = threading.main_thread().ident
+        stacks = []
+        for (tid, key), seconds in self.stacks.items():
+            if any(c.co_filename == RUNNER_FILE and c.co_name in ("finish", "stop")
+                   for c, _ln in key):
+                continue                    # the profiler itself, shutting down
+            entries = list(reversed(key))   # outermost first
+            # Drop this runner's own frames (and runpy's) from the bottom of the stack.
+            while entries and entries[0][0].co_filename in skip:
+                entries.pop(0)
+            if entries:
+                stacks.append([str(tid), [[add(c), ln] for c, ln in entries], seconds])
+        threads = {str(t): {"name": self.names.get(t, f"thread {t}"), "main": t == main}
+                   for t in {tid for tid, _ in self.stacks}}
+        return {"kind": "samples", "interval": self.interval, "samples": self.samples,
+                "frames": frames, "threads": threads, "stacks": stacks}
+
+
+class CallCounter:
+    """Counts calls to the program's own functions with sys.monitoring (Python 3.12+). Library
+    functions stop reporting after their first call, so they cost almost nothing."""
+
+    def __init__(self, code_is_own):
+        self.code_is_own = code_is_own
+        self.counts = {}
+
+    def start(self):
+        m = sys.monitoring
+        self.tool = next(i for i in (m.PROFILER_ID, 3, 4) if m.get_tool(i) is None)
+        m.use_tool_id(self.tool, "python_profile")
+        counts, own, disable = self.counts, self.code_is_own, m.DISABLE
+        def on_start(code, offset):
+            if code in counts:
+                counts[code] += 1
+            elif own(code.co_filename):
+                counts[code] = 1
+            else:
+                return disable
+        m.register_callback(self.tool, m.events.PY_START, on_start)
+        m.set_events(self.tool, m.events.PY_START)
+
+    def stop(self):
+        m = sys.monitoring
+        m.set_events(self.tool, 0)
+        m.register_callback(self.tool, m.events.PY_START, None)
+        m.free_tool_id(self.tool)
+
+    def result(self):
+        add, frames = frame_table()
+        totals = {}
+        for code, n in self.counts.items():
+            i = add(code)
+            totals[i] = totals.get(i, 0) + n
+        return {"kind": "counts", "frames": frames,
+                "counts": [[i, n] for i, n in totals.items()]}
+
+
+def own_code_test(kind):
+    paths = sysconfig.get_paths()
+    def forms(p):
+        return {p + os.sep, os.path.realpath(p) + os.sep}
+    not_own = tuple(forms(paths["stdlib"]) | forms(paths["purelib"]) | forms(paths["platlib"]))
+    def is_own(filename):
+        if filename.startswith("<"):
+            return kind == "code" and filename == "<string>"
+        p = os.path.abspath(filename)
+        return not (p.startswith(not_own) or "site-packages" in p or p == RUNNER_FILE)
+    return is_own
+
+
+def record_deps(out, script):
+    paths = {script}
+    for mod in list(sys.modules.values()):
+        f = getattr(mod, "__file__", None)
+        if isinstance(f, str):
+            paths.add(f)
+    deps = {}
+    for p in paths:
+        if p and os.path.isfile(p):
+            st = os.stat(p)
+            deps[os.path.abspath(p)] = [st.st_mtime_ns, st.st_size]
+    with open(out + ".tmp", "w") as fh:
+        json.dump(deps, fh)
+    os.replace(out + ".tmp", out)
+
+
+def main_module(path, loader):
+    """A fresh __main__ module, registered so pickle and friends can find the program's
+    classes."""
+    import builtins, types
+    mod = types.ModuleType("__main__")
+    mod.__builtins__, mod.__loader__ = builtins, loader
+    if path:
+        mod.__file__ = path
+    sys.modules["__main__"] = mod
+    return mod
+
+
+def run_program(fn, *args, finish, **kwargs):
+    """Run the program. If it raises, print the traceback without this runner's frames, as
+    `python` itself would, and exit the same way."""
+    try:
+        fn(*args, **kwargs)
+    except SystemExit:
+        raise
+    except BaseException as e:
+        tb = e.__traceback__
+        while tb is not None and tb.tb_frame.f_code.co_filename == RUNNER_FILE:
+            tb = tb.tb_next
+        traceback.print_exception(type(e), e, tb)
+        sys.stderr.flush()
+        if isinstance(e, KeyboardInterrupt):
+            # Exit "killed by Ctrl-C", like python does, after saving the samples.
+            finish()
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+            os.kill(os.getpid(), signal.SIGINT)
+        sys.exit(1)
+
+
+def main():
+    out, mode, kind, interval = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4])
+    target = sys.argv[5:]
+    collector = Sampler(interval) if mode == "samples" else CallCounter(own_code_test(kind))
+    started = time.perf_counter()
+    finished = []
+
+    # Runs after the program's non-daemon threads have finished, so they're sampled too.
+    def finish():
+        if finished:
+            return
+        finished.append(True)
+        collector.stop()
+        data = collector.result()
+        data["wall"] = time.perf_counter() - started
+        with open(out + ".tmp", "w") as fh:
+            json.dump(data, fh)
+        os.replace(out + ".tmp", out)
+        if os.environ.get("PLP_DEPS_FILE"):
+            record_deps(os.environ["PLP_DEPS_FILE"], os.environ.get("PLP_SCRIPT", ""))
+    atexit.register(finish)
+
+    # Same sys.argv and sys.path[0] as running the program directly.
+    if kind == "script":
+        path = target[0]
+        sys.argv = target
+        sys.path[0] = os.path.dirname(os.path.abspath(path))
+        if os.path.isfile(path) and not path.endswith(".pyz"):
+            # Like `python script.py`, without runpy's lookups showing up in the samples.
+            import importlib.machinery
+            with open(path, "rb") as fh:
+                code = compile(fh.read(), path, "exec")
+            mod = main_module(path, importlib.machinery.SourceFileLoader("__main__", path))
+            collector.start()
+            run_program(exec, code, mod.__dict__, finish=finish)
+        else:
+            collector.start()
+            run_program(runpy.run_path, path, run_name="__main__", finish=finish)
+    elif kind == "module":
+        sys.argv = target
+        sys.path[0] = os.getcwd()
+        collector.start()
+        run_program(runpy.run_module, target[0], run_name="__main__", alter_sys=True,
+                    finish=finish)
+    else:
+        sys.argv = ["-c"] + target[1:]
+        sys.path[0] = ""
+        code = compile(target[0], "<string>", "exec")
+        mod = main_module(None, None)
+        collector.start()
+        run_program(exec, code, mod.__dict__, finish=finish)
+
+
+main()
+'''
+
+
+def die(msg, code=2):
+    print(f"python_profile: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def need(module, pip_name):
+    try:
+        __import__(module)
+    except ImportError:
+        die(f"needs the '{pip_name}' package. Install it into this environment "
+            f"({sys.executable}), e.g.: uv pip install {pip_name}", 1)
+
+
+# --------------------------------------------------------------------------------------------
+# Command line
+
+def split_argv(argv):
+    """Split argv into (our options, target) where target starts at the script or at -m/-c.
+
+    Everything after the script name (or after the -m/-c argument) belongs to the
+    profiled program, even if it looks like one of our options."""
+    takes_value = {"-u", "--unit", "-n", "--top", "--callers", "--prune", "--lines", "--thread",
+                   "--interval"}
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--":
+            return argv[:i], argv[i + 1:]
+        if a in ("-m", "-c") or not a.startswith("-") or a == "-":
+            return argv[:i], argv[i:]
+        if a == "--callees":
+            # Optional value: plain --callees means the whole program. The next word is the
+            # script (not FUNC) if it's an existing file; FUNC is a name or file.py:line.
+            nxt = argv[i + 1] if i + 1 < len(argv) else None
+            takes = nxt is not None and not nxt.startswith("-") and not os.path.isfile(nxt)
+            i += 2 if takes else 1
+            continue
+        if a in takes_value:
+            i += 2
+            continue
+        # Bundled short flags like -af, or -u/-n with an attached value like -n50
+        if re.fullmatch(r"-[a-zA-Z]+", a) and any(c in "un" for c in a[1:]):
+            pos = min(a.index(c) for c in "un" if c in a[1:])
+            i += 1 if pos < len(a) - 1 else 2
+            continue
+        i += 1
+    return argv, []
+
+
+class HelpParser(argparse.ArgumentParser):
+    def format_help(self):
+        # Put -h on its own line instead of under a lone "options:" heading.
+        return re.sub(r"^(?:options|optional arguments):\n  (-h, --help)", r"\1",
+                      super().format_help(), count=1, flags=re.M)
+
+
+def parse_args():
+    parser = HelpParser(
+        prog="python_profile",
+        usage="python_profile [options] script.py [args...]\n"
+              "       python_profile [options] -m package.module [args...]\n"
+              "       python_profile [options] -c 'code' [args...]",
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=f"Cache: {CACHE_DIR}  (safe to delete)",
+    )
+    reports = parser.add_argument_group("REPORTING OPTIONS")
+    reports.add_argument("--lines", metavar="FUNC", action="append", default=[],
+                         help="line-by-line heat map of FUNC. Repeatable")
+    reports.add_argument("--callers", metavar="FUNC", action="append", default=[],
+                         help="tree of who calls FUNC. Repeatable")
+    reports.add_argument("--callees", metavar="FUNC", action="append", default=[], nargs="?",
+                         const="__main__",
+                         help="tree of what FUNC calls; without FUNC (or with __main__), the "
+                              "whole program. Repeatable")
+    reports.add_argument("--packages", action="store_true",
+                         help="time per package (your code, each library, each standard "
+                              "library module) instead of per function")
+    reports.add_argument("--counts", action="store_true",
+                         help="report call counts for your functions instead of timings "
+                              "(a separate run; needs Python 3.12+)")
+
+    display = parser.add_argument_group("DISPLAY OPTIONS")
+    display.add_argument("--thread", metavar="NAME",
+                         help="only this thread: 'main', 'all', or part of a thread's name "
+                              "(default: main for the overview, all for --lines and trees)")
+    display.add_argument("-n", "--top", type=int, default=25, metavar="N",
+                         help="overview and counts: show the top N functions (default 25)")
+    display.add_argument("-a", "--all", action="store_true",
+                         help="overview and counts: show every function")
+    display.add_argument("--cume", action="store_true",
+                         help="overview: rank by cumulative (inclusive) time instead of own "
+                              "time")
+    display.add_argument("--raw", action="store_true",
+                         help="list library functions separately instead of charging their "
+                              "time to your functions that called them; in trees, show every "
+                              "frame")
+    display.add_argument("--prune", type=float, default=3.0, metavar="PCT",
+                         help="trees: summarize branches under PCT%% of FUNC's time "
+                              "(default 3)")
+    display.add_argument("-u", "--unit", type=float, default=1e-3,
+                         help="time unit in seconds (default 1e-3 = ms; use 1 for s)")
+
+    running = parser.add_argument_group("RUNNING AND CACHING OPTIONS")
+    running.add_argument("--interval", type=float, default=1.0, metavar="MS",
+                         help="sampling interval in milliseconds (default 1). Changing it "
+                              "re-runs the program")
+    running.add_argument("-f", "--force", action="store_true",
+                         help="force a fresh run, replacing the cached result")
+    running.add_argument("--no-cache", action="store_true",
+                         help="don't use the cache at all (run fresh, don't save)")
+    running.add_argument("-k", "--keep", action="store_true",
+                         help="also copy the data file (.json) to the current directory")
+
+    ours, target = split_argv(sys.argv[1:])
+    opts = parser.parse_args(ours)
+    if not target:
+        parser.print_usage(sys.stderr)
+        sys.exit(2)
+    if target[0] in ("-m", "-c") and len(target) < 2:
+        die(f"{target[0]} needs an argument")
+    if opts.counts and (opts.lines or opts.callers or opts.callees or opts.packages
+                        or opts.thread):
+        die("--counts is a separate report; it can't be combined with --lines, --callers, "
+            "--callees, --packages or --thread")
+    if opts.counts and sys.version_info < (3, 12):
+        die("--counts needs Python 3.12 or later (it uses sys.monitoring)")
+    if opts.interval <= 0:
+        die("--interval must be positive")
+    return opts, target
+
+
+# --------------------------------------------------------------------------------------------
+# Working out what to run
+
+def find_module_file(modname):
+    """The file `python -m modname` would run, found without importing anything."""
+    parts = modname.split(".")
+    for base in [os.getcwd()] + sys.path[1:]:
+        if not base or not os.path.isdir(base):
+            continue
+        p = os.path.join(base, *parts)
+        for candidate in (os.path.join(p, "__main__.py"), p + ".py"):
+            if os.path.isfile(candidate):
+                return os.path.abspath(candidate)
+    return None
+
+
+def resolve_target(target):
+    """Return (name for files, kind, program's file or None, runner arguments)."""
+    if target[0] == "-c":
+        return "code", "code", None, target[1:]
+    if target[0] == "-m":
+        src = find_module_file(target[1])
+        if not src:
+            die(f"could not find module {target[1]!r}")
+        return target[1].rsplit(".", 1)[-1], "module", src, target[1:]
+    script = target[0]
+    if not os.path.isfile(script):
+        die(f"{script}: no such file")
+    return Path(script).stem, "script", os.path.abspath(script), target
+
+
+# --------------------------------------------------------------------------------------------
+# Caching and running
+
+def deps_unchanged(depsfile):
+    try:
+        deps = json.loads(depsfile.read_text())
+    except (OSError, ValueError):
+        return False
+    for path, (mtime, size) in deps.items():
+        try:
+            st = os.stat(path)
+        except OSError:
+            return False
+        if st.st_mtime_ns != mtime or st.st_size != size:
+            return False
+    return bool(deps)
+
+
+def run_child(cmd, env):
+    """Run the program, letting it handle Ctrl-C (like a shell does) while we wait.
+
+    Returns (exit code, whether Ctrl-C was pressed)."""
+    interrupted = False
+
+    def on_sigint(signum, frame):
+        nonlocal interrupted
+        interrupted = True
+
+    old = signal.signal(signal.SIGINT, on_sigint)
+    try:
+        rc = subprocess.call(cmd, env=env)
+    finally:
+        signal.signal(signal.SIGINT, old)
+    if rc < 0:  # killed by a signal
+        interrupted = interrupted or -rc == signal.SIGINT
+        rc = 128 - rc
+    return rc, interrupted
+
+
+# --------------------------------------------------------------------------------------------
+# Display basics
+
+def make_console():
+    """A rich console: colored on a terminal; plain and wide when piped or redirected."""
+    from rich.console import Console
+    if sys.stdout.isatty():
+        return Console(highlight=False), None
+    buf = io.StringIO()
+    return Console(file=buf, width=200, color_system=None, highlight=False), buf
+
+
+def flush_plain(buf):
+    if buf is not None:
+        sys.stdout.write("".join(line.rstrip() + "\n" for line in buf.getvalue().splitlines()))
+
+
+# Colors are the terminal's own ANSI palette (named colors, never RGB), so they follow its light
+# or dark theme. Faint ("dim") text is avoided: many themes render it nearly invisible.
+# Override with e.g. PYTHON_PROFILE_COLORS="path=blue,note=yellow,own=bold green".
+THEME = {
+    "own": "bold",          # your functions
+    "other": "",            # library, stdlib and builtin functions
+    "path": "cyan",         # file:line locations
+    "note": "magenta",      # via chains, "mostly ...", folded and pruned lines
+    "info": "italic",       # headers and explanations
+    "guide": "cyan",        # tree branches
+    "hot": "bold red",      # heat map: lines with at least half the hottest line's time
+    "warm": "red",          # heat map: lines with at least 15% of it
+}
+for _item in filter(None, os.environ.get("PYTHON_PROFILE_COLORS", "").split(",")):
+    _role, _, _style = _item.partition("=")
+    if _role.strip() in THEME:
+        THEME[_role.strip()] = _style.strip()
+
+
+def unit_label(unit):
+    return {1: "s", 1e-3: "ms", 1e-6: "µs", 1e-9: "ns"}.get(unit, f"×{unit:g} s")
+
+
+class PathShortener:
+    def __init__(self, code_is_own=False):
+        self.code_is_own = code_is_own      # python -c: <string> is the program itself
+        paths = sysconfig.get_paths()
+        self.cwd = os.getcwd() + os.sep
+
+        # Match both the configured and the resolved form of each directory (e.g. Homebrew's
+        # /opt/homebrew/opt/python@3.x/... symlinks vs. the /opt/homebrew/Cellar/... files
+        # that code objects point at).
+        def forms(p):
+            return sorted({p + os.sep, os.path.realpath(p) + os.sep}, key=len, reverse=True)
+        self.libs = [f for p in {paths["purelib"], paths["platlib"]} for f in forms(p)]
+        self.stdlibs = forms(paths["stdlib"])
+
+    def kind_and_path(self, fn):
+        """Return (kind, short path) where kind is 'own', 'lib' or 'std'."""
+        if fn == "<string>" and self.code_is_own:
+            return "own", fn
+        if fn.startswith("<"):
+            return "std", fn
+        p = os.path.abspath(fn)
+        for lib in self.libs:
+            if p.startswith(lib):
+                return "lib", p[len(lib):]
+        for std in self.stdlibs:
+            if p.startswith(std):
+                return "std", p[len(std):]
+        if p.startswith(self.cwd):
+            return "own", p[len(self.cwd):]
+        if "site-packages" in p:
+            return "lib", p.split("site-packages" + os.sep, 1)[-1]
+        return "own", p
+
+
+# --------------------------------------------------------------------------------------------
+# The sampled profile
+
+class Profile:
+    """Samples loaded from the runner's file. A frame is a function: (file, qualname, first
+    line), referred to by its index. A stack is a list of (frame, line), outermost first."""
+
+    def __init__(self, data, srcfile, depsfile=None):
+        self.srcfile = srcfile
+        self.depsfile = depsfile
+        self.interval = data.get("interval", 0.001)
+        self.frames = [tuple(f) for f in data["frames"]]
+        self.samples = data.get("samples", 0)
+        self.wall = data.get("wall", 0.0)
+        # Without a source file this is a python -c run, whose code is <string>. Otherwise
+        # <string> frames are code that libraries exec (dataclasses, namedtuple, ...).
+        short = PathShortener(code_is_own=srcfile is None)
+        self.short = short
+        self.kinds, self.paths = [], []
+        for fn, _q, _ln in self.frames:
+            k, p = short.kind_and_path(fn)
+            self.kinds.append(k)
+            self.paths.append(p)
+        self.threads = data.get("threads", {})
+        self.stacks = [(tid, [tuple(e) for e in st], s) for tid, st, s in data.get("stacks", [])]
+        self.thread_time = Counter()
+        for tid, _st, s in self.stacks:
+            self.thread_time[tid] += s
+
+    def is_own(self, f):
+        return self.kinds[f] == "own"
+
+    def label(self, f):
+        """Short readable name: Class.method for your code, module.Class.method otherwise."""
+        fn, q, _ln = self.frames[f]
+        q = q.replace("<locals>.", "")
+        if self.is_own(f):
+            return q
+        if fn.startswith("<frozen ") and fn.endswith(">"):
+            mod = fn[len("<frozen "):-1]
+        else:
+            p = Path(fn)
+            mod = p.parent.name if p.stem == "__init__" else p.stem
+        return f"{mod}.{q}"
+
+    def where(self, f):
+        return f"{self.paths[f]}:{self.frames[f][2]}" if self.paths[f] else ""
+
+    def text(self, f):
+        from rich.text import Text
+        t = Text().append(self.label(f), style=THEME["own"] if self.is_own(f) else THEME["other"])
+        if self.paths[f]:
+            t.append(f"  {self.where(f)}", style=THEME["path"])
+        return t
+
+    # ----- threads
+
+    def thread_label(self, tid):
+        info = self.threads.get(tid, {})
+        if info.get("main"):
+            return "main thread"
+        name = info.get("name", f"thread {tid}")
+        if "(" not in name:
+            # Name it after the function it runs.
+            entry = self.thread_entry(tid)
+            if entry is not None:
+                return f"{name} ({self.label(entry)})"
+        return name
+
+    def main_tid(self):
+        return next((t for t, i in self.threads.items() if i.get("main")), None)
+
+    def select_threads(self, spec, default):
+        spec = spec or default
+        if spec == "all":
+            return set(self.thread_time)
+        if spec == "main":
+            return {self.main_tid()}
+        hits = {t for t in self.thread_time if spec.lower() in self.thread_label(t).lower()}
+        if not hits:
+            die(f"no thread matches {spec!r}. Threads: "
+                + ", ".join(self.thread_label(t) for t in self.thread_time))
+        return hits
+
+    def threads_desc(self, tids):
+        if len(tids) == len(self.thread_time) and len(tids) > 1:
+            return "all threads"
+        return ", ".join(self.thread_label(t) for t in sorted(tids, key=lambda t: -self.thread_time[t]))
+
+    def stacks_in(self, tids):
+        return [(st, s) for t, st, s in self.stacks if t in tids]
+
+    # ----- finding functions
+
+    def find(self, spec):
+        """Frames matching spec: a name (func, Class.method, module.func), file.py:line, or
+        __main__ for the program's top level. Exact matches win over substring matches."""
+        if spec == "__main__":
+            src = self.srcfile and os.path.abspath(self.srcfile)
+            return [f for f, (fn, q, _ln) in enumerate(self.frames)
+                    if q == "<module>" and (fn == "<string>" if src is None
+                                            else os.path.abspath(fn) == src)]
+        exact, partial = [], []
+        for f, (fn, q, ln) in enumerate(self.frames):
+            names = {q, q.rsplit(".", 1)[-1], self.label(f)}
+            if ":" in spec and f"{fn}:{ln}".endswith(spec):
+                exact.append(f)
+            elif spec in names:
+                exact.append(f)
+            elif any(spec in n for n in names):
+                partial.append(f)
+        # "wait" means your wait(), not subprocess.wait, when exactly one label is spelled that way.
+        labelled = [f for f in exact if self.label(f) == spec]
+        if len(labelled) == 1:
+            return labelled
+        return exact or partial
+
+    def unsampled(self, spec):
+        """Functions of yours named spec that exist in the source but have no samples, as
+        (qualname, short path, line). Searches the program and the modules of yours it
+        imported."""
+        files = {self.srcfile} if self.srcfile else set()
+        try:
+            files |= set(json.loads(Path(self.depsfile).read_text()))
+        except (OSError, TypeError, ValueError):
+            pass
+        found = []
+        for path in sorted(f for f in files if f):
+            kind, short = self.short.kind_and_path(path)
+            if kind != "own" or not path.endswith(".py"):
+                continue
+            try:
+                tree = ast.parse(Path(path).read_text())
+            except (OSError, SyntaxError, ValueError):
+                continue
+            def walk(node, prefix):
+                for child in ast.iter_child_nodes(node):
+                    if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                        q = prefix + child.name
+                        if not isinstance(child, ast.ClassDef):
+                            if spec in (child.name, q) or (":" in spec and
+                                    f"{path}:{child.lineno}".endswith(spec)):
+                                found.append((q, short, child.lineno))
+                        walk(child, q + "." if isinstance(child, ast.ClassDef)
+                             else q + ".<locals>.")
+            walk(tree, "")
+        return found
+
+    def thread_entry(self, tid):
+        """The function a thread was started on: its first frame outside threading.py."""
+        for t, st, _s in self.stacks:
+            if t == tid:
+                for f, _ln in st:
+                    if os.path.basename(self.frames[f][0]) != "threading.py":
+                        return f
+        return None
+
+    def find_one(self, spec, console, time_of, tids=None):
+        """The single frame for spec, or None after explaining the problem on console."""
+        from rich.text import Text
+        matches = self.find(spec)
+        if spec == "__main__" and tids and not any(time_of(f) for f in matches):
+            # The program's top level doesn't run in these threads: start at their entry.
+            entries = {self.thread_entry(t) for t in tids} - {None}
+            if len(entries) == 1:
+                return entries.pop()
+        if not matches and spec != "__main__":
+            if found := self.unsampled(spec):
+                where = ", ".join(f"{short}:{ln}" for _q, short, ln in found[:3])
+                console.print(
+                    f"{spec!r} ({where}) has no samples: it ran for under about "
+                    f"{self.interval * 1e3:g} ms in all (samples are that far apart), or it "
+                    f"didn't run{' in these threads' if tids else ''}. --counts shows whether "
+                    f"it was called.")
+                return None
+        if not matches:
+            note = (" (__main__ needs a script or -m module.)" if spec == "__main__" else
+                    " Functions written in C (time.sleep, select.select, ...) never appear in "
+                    "samples; their time is on the line that calls them.")
+            console.print(f"No function matches {spec!r}.{note}")
+            return None
+        if len(matches) > 1:
+            console.print(f"{spec!r} matches {len(matches)} functions; name one more exactly, "
+                          f"e.g. with file:line:")
+            for f in sorted(matches, key=lambda f: -time_of(f))[:10]:
+                hint = f"   → {self.where(f)}" if self.where(f) else ""
+                console.print(Text("  ").append(self.text(f)).append(hint, style=THEME["path"]))
+            return None
+        return matches[0]
+
+    def inclusive(self, tids):
+        incl = Counter()
+        for st, s in self.stacks_in(tids):
+            for f in {f for f, _ln in st}:
+                incl[f] += s
+        return incl
+
+
+def load(outfile, srcfile):
+    return Profile(json.loads(Path(outfile).read_text()), srcfile)
+
+
+# --------------------------------------------------------------------------------------------
+# Overview
+
+def show_overview(prof, opts):
+    from rich.table import Table
+    from rich.text import Text
+    from rich import box
+
+    tids = prof.select_threads(opts.thread, "main")
+    stacks = prof.stacks_in(tids)
+    total = sum(s for _st, s in stacks) or 1e-12
+    folded = not opts.raw
+
+    own, libs, incl = Counter(), Counter(), Counter()
+    mostly = defaultdict(Counter)
+    unattributed, unattributed_leaf = 0.0, Counter()
+    for st, s in stacks:
+        for f in {f for f, _ln in st}:
+            incl[f] += s
+        if not folded:
+            own[st[-1][0]] += s
+            continue
+        # Charge the sample to the innermost of your functions on the stack.
+        i = next((i for i in range(len(st) - 1, -1, -1) if prof.is_own(st[i][0])), None)
+        if i is None:
+            unattributed += s
+            unattributed_leaf[st[-1][0]] += s
+            continue
+        f = st[i][0]
+        own[f] += s
+        if i < len(st) - 1:
+            libs[f] += s
+            mostly[f][st[-1][0]] += s
+
+    rows = [(own[f], incl[f], f) for f in own]
+    if unattributed > total * 1e-3:
+        rows.append((unattributed, unattributed, None))
+    rows.sort(key=lambda r: r[1] if opts.cume else r[0], reverse=True)
+    shown = rows if opts.all else rows[:opts.top]
+
+    u = opts.unit
+    lbl = unit_label(u)
+    console, buf = make_console()
+    nfuncs = (f"{sum(1 for r in rows if r[2] is not None)} of your functions" if folded
+              else f"{len(rows)} functions")
+    console.print(f"{prof.threads_desc(tids).capitalize()} · {total:.3f} s · {nfuncs} · "
+                  f"{'all' if opts.all else f'top {len(shown)}'} by "
+                  f"{'inclusive' if opts.cume else 'own'} time · times in {lbl}")
+    if folded:
+        console.print("Own time includes the library code each function called "
+                      "(--raw to list it separately)", style=THEME["info"])
+    if len(tids) > 1:
+        console.print("Times add up across threads, so they can exceed the run time",
+                      style=THEME["info"])
+
+    table = Table(box=box.SIMPLE_HEAD, pad_edge=False, show_edge=False)
+    table.add_column(f"Own ({lbl})", justify="right")
+    table.add_column("Own %", justify="right")
+    if folded:
+        table.add_column(f"In libs ({lbl})", justify="right")
+    table.add_column(f"Incl ({lbl})", justify="right")
+    table.add_column("Function")
+    for t_own, t_incl, f in shown:
+        if f is None:
+            leaf = prof.label(unattributed_leaf.most_common(1)[0][0])
+            table.add_row(f"{t_own / u:,.1f}", f"{100 * t_own / total:.1f}", f"{t_own / u:,.1f}",
+                          "", Text(f"(none of your code on the stack; mostly {leaf})",
+                                   style=THEME["note"]))
+            continue
+        where = prof.text(f)
+        if folded and libs[f] >= 0.5 * t_own:
+            where.append(f"  ← mostly {prof.label(mostly[f].most_common(1)[0][0])}",
+                         style=THEME["note"])
+        cells = [f"{t_own / u:,.1f}", f"{100 * t_own / total:.1f}"]
+        if folded:
+            cells.append(f"{libs[f] / u:,.1f}" if libs[f] else "")
+        cells += [f"{t_incl / u:,.1f}", where]
+        table.add_row(*cells)
+    console.print(table)
+
+    show_other_threads(prof, tids, console)
+
+    top_own = next((f for _o, _i, f in shown if f is not None and prof.is_own(f)), None)
+    if top_own is not None:
+        name = prof.label(top_own)
+        if name == "<module>" and top_own in prof.find("__main__"):
+            name = "__main__"
+        console.print(f"More detail:  --lines {name}   --callers {name}   --callees",
+                      style=THEME["info"])
+    flush_plain(buf)
+
+
+def show_other_threads(prof, tids, console):
+    """List the threads not shown, so they aren't overlooked."""
+    from rich.text import Text
+    others = [t for t in prof.thread_time if t not in tids]
+    if others:
+        console.print("Other threads (--thread NAME to show one, --thread all for all):",
+                      style=THEME["info"])
+        for t in sorted(others, key=lambda t: -prof.thread_time[t])[:8]:
+            leaf = Counter()
+            for st, s in prof.stacks_in({t}):
+                leaf[st[-1][0]] += s
+            top = prof.label(leaf.most_common(1)[0][0]) if leaf else "?"
+            console.print(Text(f"  {prof.thread_time[t]:8.3f} s  ")
+                          .append(prof.thread_label(t), style=THEME["own"])
+                          .append(f"  mostly in {top}", style=THEME["note"]))
+
+
+# --------------------------------------------------------------------------------------------
+# Time per package
+
+def package_of(prof, f):
+    """(name, kind) of the package frame f belongs to. kind is 'yours', 'library',
+    'stdlib' or 'generated'. Your code is grouped by top-level file or directory."""
+    kind, path = prof.kinds[f], prof.paths[f]
+    if path.startswith("<frozen "):         # <frozen importlib._bootstrap>
+        return path[8:].rstrip(">").split(".")[0], "stdlib"
+    if path.startswith("<"):                # code made with exec/compile, e.g. dataclasses
+        return path, ("yours" if kind == "own" else "generated")
+    top = path.split(os.sep, 1)[0]
+    if kind == "own":
+        return (top if os.sep in path or not os.path.isabs(path) else path), "yours"
+    top = top.removesuffix(".py")
+    if kind == "lib" and top.endswith(".libs"):
+        top = top[:-5]
+    return top, ("library" if kind == "lib" else "stdlib")
+
+
+def show_packages(prof, opts):
+    from rich.table import Table
+    from rich.text import Text
+    from rich import box
+
+    tids = prof.select_threads(opts.thread, "main")
+    stacks = prof.stacks_in(tids)
+    total = sum(s for _st, s in stacks) or 1e-12
+    pkg = [package_of(prof, f) for f in range(len(prof.frames))]
+
+    own, incl = Counter(), Counter()
+    for st, s in stacks:
+        own[pkg[st[-1][0]]] += s
+        for p in {pkg[f] for f, _ln in st}:
+            incl[p] += s
+
+    rows = sorted(incl, key=lambda p: (incl[p] if opts.cume else own[p], incl[p]), reverse=True)
+    shown = rows if opts.all else rows[:opts.top]
+
+    u = opts.unit
+    lbl = unit_label(u)
+    console, buf = make_console()
+    console.print(f"{prof.threads_desc(tids).capitalize()} · {total:.3f} s · {len(rows)} packages"
+                  f" · {'all' if opts.all else f'top {len(shown)}'} by "
+                  f"{'inclusive' if opts.cume else 'own'} time · times in {lbl}")
+    console.print("Own: running the package's code (including C functions it calls, like "
+                  "select or sleep). Incl: own plus everything it called",
+                  style=THEME["info"])
+    if len(tids) > 1:
+        console.print("Times add up across threads, so they can exceed the run time",
+                      style=THEME["info"])
+
+    table = Table(box=box.SIMPLE_HEAD, pad_edge=False, show_edge=False)
+    table.add_column(f"Own ({lbl})", justify="right")
+    table.add_column("Own %", justify="right")
+    table.add_column(f"Incl ({lbl})", justify="right")
+    table.add_column("Incl %", justify="right")
+    table.add_column("Package")
+    for p in shown:
+        name, kind = p
+        style = THEME["own"] if kind == "yours" else THEME["other"]
+        table.add_row(f"{own[p] / u:,.1f}" if own[p] else "",
+                      f"{100 * own[p] / total:.1f}" if own[p] else "",
+                      f"{incl[p] / u:,.1f}", f"{100 * incl[p] / total:.1f}",
+                      Text(name, style=style).append(f"  {kind}", style=THEME["note"]))
+    console.print(table)
+    show_other_threads(prof, tids, console)
+    flush_plain(buf)
+
+
+# --------------------------------------------------------------------------------------------
+# Callers and callees trees
+
+class Node:
+    __slots__ = ("total", "kids", "via", "leaves")
+
+    def __init__(self):
+        self.total = 0.0
+        self.kids = {}
+        self.via = Counter()
+        self.leaves = Counter()     # (kind, frame) -> seconds; kind: self, libs, top
+
+
+def build_tree(prof, root, tids, up, folded):
+    """Every sample containing root, folded into a tree of callers (up) or callees (down).
+    Uses root's outermost occurrence on each stack, so recursion isn't counted twice."""
+    tree = Node()
+    for st, s in prof.stacks_in(tids):
+        pos = next((i for i, (f, _ln) in enumerate(st) if f == root), None)
+        if pos is None:
+            continue
+        seq = [f for f, _ln in (reversed(st[:pos]) if up else st[pos + 1:])]
+        nodes, via = [], []
+        for f in seq:
+            if not folded or prof.is_own(f):
+                # via is in seq order; show it in calling order.
+                nodes.append((f, tuple(reversed(via)) if up else tuple(via)))
+                via = []
+            else:
+                via.append(f)
+        node = tree
+        node.total += s
+        for f, v in nodes:
+            node = node.kids.setdefault(f, Node())
+            node.total += s
+            node.via[v] += s
+        if via:
+            # Library frames past your last function: where the time went (callees), or the
+            # outermost frame when none of your code is above (callers).
+            node.leaves[("top" if up else "libs", via[-1])] += s
+        elif not up:
+            node.leaves[("self", None)] += s
+    return tree
+
+
+def show_call_trees(prof, opts):
+    from rich.text import Text
+
+    console, buf = make_console()
+    u = opts.unit
+    lbl = unit_label(u)
+    folded = not opts.raw
+    tids = prof.select_threads(opts.thread, "all")
+    incl = prof.inclusive(tids)
+
+    def via_text(via):
+        names = [prof.label(f) for f in via]
+        if len(names) > 3:
+            names = [names[0], "…", names[-1]]
+        return " → ".join(names)
+
+    requests = [(spec, True) for spec in opts.callers] + [(spec, False) for spec in opts.callees]
+    for n, (spec, up) in enumerate(requests):
+        if n:
+            console.print()
+        root = prof.find_one(spec, console, lambda f: incl[f], tids)
+        if root is None:
+            continue
+        tree = build_tree(prof, root, tids, up, folded)
+        total = tree.total
+        if not total:
+            console.print(Text("No samples in ").append(prof.text(root))
+                          .append(f" ({prof.threads_desc(tids)}). It ran for less than about "
+                                  f"{opts.interval:g} ms, or not at all."))
+            continue
+        threshold = total * opts.prune / 100
+
+        head = Text(f"{'Callers of' if up else 'Calls made by'} ")
+        head.append(prof.text(root))
+        head.append(f" · {total / u:,.1f} {lbl} · {prof.threads_desc(tids)} · branches under "
+                    f"{opts.prune:g}% summarized · times in {lbl}", style=THEME["info"])
+        console.print(head)
+        if folded:
+            console.print("Library frames in between are folded into \"via\" notes "
+                          "(--raw to show them)", style=THEME["info"])
+
+        def line(prefix, share, body):
+            t = Text(f"{share / u:>10,.1f} {100 * share / total:5.1f}%  ")
+            t.append(prefix, style=THEME["guide"])
+            t.append(body)
+            console.print(t, overflow="fold")
+
+        def expand(node, path, prefix):
+            if len(path) > 12:
+                line(prefix + "└─ ", node.total,
+                     Text("… (deeper levels not shown)", style=THEME["note"]))
+                return
+            items = [("node", f, k.total, k) for f, k in node.kids.items()]
+            grouped = defaultdict(Counter)
+            for (kind, f), s in node.leaves.items():
+                grouped[kind][f] += s
+            for kind, c in grouped.items():
+                items.append(("leaf", kind, sum(c.values()), c.most_common(1)[0][0]))
+            items.sort(key=lambda it: -it[2])
+            shown = [it for it in items if it[2] >= threshold]
+            rest = [it for it in items if it[2] < threshold]
+            rest_sum = sum(it[2] for it in rest)
+            # Mention pruned branches only if together they're worth noticing.
+            entries = shown + ([("rest", None, rest_sum, len(rest))]
+                               if rest and rest_sum >= min(threshold, total * 0.01) else [])
+            if len(entries) == 1 and entries[0][:2] == ("leaf", "self"):
+                return  # "(its own lines)" alone would just repeat the line above
+            for i, (kind, k, share, extra) in enumerate(entries):
+                last = i == len(entries) - 1
+                branch, cont = ("└─ ", "   ") if last else ("├─ ", "│  ")
+                if kind == "rest":
+                    line(prefix + branch, share,
+                         Text(f"({extra} more, each under {opts.prune:g}%)", style=THEME["note"]))
+                elif kind == "leaf":
+                    if k == "self":
+                        # Includes C functions it calls (time.sleep, select.select, ...): they
+                        # aren't frames, so their time stays on the calling line.
+                        body = Text("(its own lines)", style=THEME["note"])
+                    elif k == "top" and os.path.basename(prof.frames[extra][0]) == "threading.py":
+                        body = Text("(started as a thread)", style=THEME["note"])
+                    elif k == "top":
+                        body = Text(f"(not called from your code; top: {prof.label(extra)})",
+                                    style=THEME["note"])
+                    else:
+                        body = Text(f"(in libraries, mostly {prof.label(extra)})",
+                                    style=THEME["note"])
+                    line(prefix + branch, share, body)
+                else:
+                    body = prof.text(k)
+                    via = extra.via.most_common(1)[0][0]
+                    if via:
+                        body.append(f"  via {via_text(via)}", style=THEME["note"])
+                    if k in path:
+                        body.append("  (recursive)", style=THEME["note"])
+                        line(prefix + branch, share, body)
+                        continue
+                    line(prefix + branch, share, body)
+                    expand(extra, path + (k,), prefix + cont)
+
+        line("", total, prof.text(root))
+        expand(tree, (root,), "")
+
+    flush_plain(buf)
+
+
+# --------------------------------------------------------------------------------------------
+# Line heat map
+
+def function_end(path, firstlineno, _cache={}):
+    """Last line of the function starting at firstlineno (its def or first decorator)."""
+    if path not in _cache:
+        ends = {}
+        try:
+            tree = ast.parse(Path(path).read_bytes(), path)
+            for n in ast.walk(tree):
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    start = min([n.lineno] + [d.lineno for d in n.decorator_list])
+                    ends[start] = n.end_lineno
+        except (OSError, SyntaxError, ValueError):
+            pass
+        _cache[path] = ends
+    return _cache[path].get(firstlineno)
+
+
+def bar(fraction, width=10):
+    eighths = round(fraction * width * 8)
+    full, part = divmod(eighths, 8)
+    return ("█" * full + ("", "▏", "▎", "▍", "▌", "▋", "▊", "▉")[part]) or "▏"
+
+
+def show_line_heatmaps(prof, opts):
+    from rich.text import Text
+
+    console, buf = make_console()
+    u = opts.unit
+    lbl = unit_label(u)
+    tids = prof.select_threads(opts.thread, "all")
+    incl = prof.inclusive(tids)
+
+    for n, spec in enumerate(opts.lines):
+        if n:
+            console.print()
+        target = prof.find_one(spec, console, lambda f: incl[f])
+        if target is None:
+            continue
+        per_line, calls, nsamples = Counter(), defaultdict(Counter), 0
+        for st, s in prof.stacks_in(tids):
+            pos = next((i for i, (f, _ln) in enumerate(st) if f == target), None)
+            if pos is None:
+                continue
+            ln = st[pos][1]
+            per_line[ln] += s
+            nsamples += 1
+            if pos < len(st) - 1:
+                calls[ln][st[pos + 1][0]] += s
+        total = sum(per_line.values())
+        if not total:
+            console.print(Text("No samples in ").append(prof.text(target))
+                          .append(f" ({prof.threads_desc(tids)}). It ran for less than about "
+                                  f"{opts.interval:g} ms, or not at all."))
+            continue
+
+        fn, _q, first = prof.frames[target]
+        if prof.frames[target][1] == "<module>":
+            first, last = 1, max(len(linecache.getlines(fn)), max(per_line))
+        else:
+            last = function_end(fn, first) or max(per_line)
+        last = max(last, max(per_line))
+        hottest = max(per_line.values())
+
+        head = Text().append(prof.text(target))
+        head.append(f" · {total / u:,.1f} {lbl} · {prof.threads_desc(tids)} · times in {lbl}",
+                    style=THEME["info"])
+        console.print(head)
+        if not linecache.getlines(fn):
+            console.print("(source not available)", style=THEME["note"])
+
+        width = console.width
+        context = 2
+
+        def show_gap(lines):
+            # Keep a little code around sampled lines; collapse the rest to a single line.
+            if len(lines) <= 2 * context + 1:
+                for ln in lines:
+                    show(ln)
+                return
+            # A gap always follows a line that's shown; it's followed by one unless it ends
+            # the function.
+            head = lines[:context]
+            tail = lines[-context:] if lines[-1] + 1 in per_line else []
+            for ln in head:
+                show(ln)
+            hidden = len(lines) - len(head) - len(tail)
+            console.print(Text(f"{'':28}   ⋮  ({hidden} lines)", style=THEME["note"]))
+            for ln in tail:
+                show(ln)
+
+        def show(ln):
+            s = per_line.get(ln, 0.0)
+            src = linecache.getline(fn, ln).rstrip("\n").expandtabs()
+            t = Text()
+            if s:
+                share = s / hottest
+                heat = THEME["hot"] if share >= 0.5 else THEME["warm"] if share >= 0.15 else ""
+                t.append(f"{s / u:>9,.1f} {100 * s / total:5.1f}%  ", style=heat)
+                t.append(f"{bar(share):<10}", style=heat)
+            else:
+                t.append(" " * 28)
+            t.append(f" {ln:>5}  ", style=THEME["path"])
+            note = ""
+            if ln in calls and s:
+                callee, cs = calls[ln].most_common(1)[0]
+                if cs >= 0.3 * s:
+                    note = f"  → {prof.label(callee)}"
+            room = max(10, width - len(t) - len(note) - 1)
+            t.append(src if len(src) <= room else src[:room - 1] + "…")
+            t.append(note, style=THEME["note"])
+            console.print(t, overflow="crop", no_wrap=True)
+
+        gap = []
+        for ln in range(first, last + 1):
+            if ln in per_line or ln == first:
+                if gap:
+                    show_gap(gap)
+                    gap = []
+                show(ln)
+            else:
+                gap.append(ln)
+        if gap:
+            show_gap(gap)
+
+    flush_plain(buf)
+
+
+# --------------------------------------------------------------------------------------------
+# Call counts
+
+def show_counts(data, opts):
+    from rich.table import Table
+    from rich.text import Text
+    from rich import box
+
+    prof = Profile({"frames": data["frames"]}, None)
+    counts = sorted(((n, f) for f, n in data["counts"]), reverse=True)
+    console, buf = make_console()
+    if not counts:
+        console.print("No calls to your functions were recorded.")
+        flush_plain(buf)
+        return
+    shown = counts if opts.all else counts[:opts.top]
+    console.print(f"Calls to your functions · {len(counts)} functions, {sum(n for n, _ in counts):,} "
+                  f"calls · {'all' if opts.all else f'top {len(shown)}'} by calls")
+    console.print("Counted in a separate run with no timings: counting slows down call-heavy "
+                  "code", style=THEME["info"])
+    table = Table(box=box.SIMPLE_HEAD, pad_edge=False, show_edge=False)
+    table.add_column("Calls", justify="right")
+    table.add_column("Function")
+    for n, f in shown:
+        table.add_row(f"{n:,}", prof.text(f))
+    console.print(table)
+    flush_plain(buf)
+
+
+# --------------------------------------------------------------------------------------------
+
+def main():
+    if hasattr(signal, "SIGPIPE"):
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # quiet exit when piped into head, etc.
+    need("rich", "rich")
+
+    opts, target = parse_args()
+    name, kind, srcfile, runner_args = resolve_target(target)
+    mode = "counts" if opts.counts else "samples"
+    interval = opts.interval / 1000
+
+    # Cache entry keyed on what actually runs, from where, and with which interpreter.
+    tmpdir = None
+    if opts.no_cache:
+        tmpdir = Path(tempfile.mkdtemp(prefix="python-profile."))
+        base = tmpdir / name
+    else:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        # The runner's code is part of the key, so a changed runner never reuses old data.
+        key_material = "\0".join([CACHE_VERSION, RUNNER, sys.executable, os.getcwd(), mode,
+                                  f"{interval:g}" if mode == "samples" else "", *target])
+        base = CACHE_DIR / f"{name}-{hashlib.sha256(key_material.encode()).hexdigest()[:16]}"
+    outfile = base.with_name(f"{base.name}.{mode}.json")
+    depsfile = base.with_name(base.name + ".deps")
+    rcfile = base.with_name(base.name + ".rc")
+    partialfile = base.with_name(base.name + ".partial")  # present if the run was interrupted
+
+    try:
+        cached = (not opts.no_cache and not opts.force and outfile.is_file()
+                  and rcfile.is_file() and deps_unchanged(depsfile))
+
+        if cached:
+            rc = int(rcfile.read_text().strip() or 0)
+            when = datetime.fromtimestamp(outfile.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+            what = ("partial profile from a run interrupted at" if partialfile.is_file()
+                    else "profile from")
+            if mode == "counts":
+                what = what.replace("profile", "call counts")
+            print(f"(cached {what} {when}; program and imports unchanged; -f to re-run)",
+                  file=sys.stderr)
+        else:
+            runner = base.parent / f"_runner{CACHE_VERSION}.py"
+            if not runner.is_file() or runner.read_text() != RUNNER:
+                runner.write_text(RUNNER)
+            for f in (outfile, depsfile, rcfile, partialfile):
+                f.unlink(missing_ok=True)
+            env = dict(os.environ, PLP_DEPS_FILE=str(depsfile), PLP_SCRIPT=srcfile or "")
+            cmd = [sys.executable, str(runner), str(outfile), mode, kind, f"{interval:g}",
+                   *runner_args]
+            rc, interrupted = run_child(cmd, env)
+            print()
+            if interrupted:
+                print("(interrupted: showing the partial profile)", file=sys.stderr)
+            if not opts.no_cache:
+                # Interrupted runs are cached too, marked so a cache hit says it's partial.
+                # If the program didn't get to write its imports list (e.g. it was killed
+                # outright), there's no deps file and the next run starts fresh anyway.
+                if interrupted:
+                    partialfile.write_text("")
+                rcfile.write_text(f"{rc}\n")
+
+        if not outfile.is_file():
+            print("python_profile: no profile data was written (the program may have been "
+                  "killed, or exited with os._exit)", file=sys.stderr)
+            return rc
+        data = json.loads(outfile.read_text())
+        if mode == "counts":
+            show_counts(data, opts)
+        else:
+            prof = Profile(data, srcfile, depsfile)
+            if not prof.stacks:
+                print("python_profile: no samples were recorded (the program finished in "
+                      f"under about {opts.interval:g} ms)", file=sys.stderr)
+            elif opts.lines or opts.callers or opts.callees or opts.packages:
+                if opts.packages:
+                    show_packages(prof, opts)
+                    if opts.lines or opts.callers or opts.callees:
+                        print()
+                if opts.lines:
+                    show_line_heatmaps(prof, opts)
+                if opts.callers or opts.callees:
+                    if opts.lines:
+                        print()
+                    show_call_trees(prof, opts)
+            else:
+                show_overview(prof, opts)
+        if opts.keep:
+            shutil.copyfile(outfile, f"{name}.{mode}.json")
+            print(f"Saved ./{name}.{mode}.json", file=sys.stderr)
+    finally:
+        if tmpdir:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())
