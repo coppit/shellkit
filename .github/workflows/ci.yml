@@ -38,6 +38,7 @@ jobs:
       # Unraid has curl, but this image doesn't, and slackpkg doesn't install dependencies
       - name: Install curl
         run: |
+          slackpkg -batch=on -default_answer=y update gpg
           slackpkg -batch=on -default_answer=y update
           slackpkg -batch=on -default_answer=y install curl nghttp2 brotli libpsl libidn2 libssh2 cyrus-sasl
           curl --version

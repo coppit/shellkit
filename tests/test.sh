@@ -19,6 +19,9 @@ ALLOWED_MISSING=${ALLOWED_MISSING:-}
 
 set -u
 
+# The throwaway homes get the default XDG folders. GitHub's runners set some of these to the runner's own home.
+unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME
+
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/shellkit-test.XXXXXX") || exit 1
 trap 'rm -rf "$WORK"' EXIT
