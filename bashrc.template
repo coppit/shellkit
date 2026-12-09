@@ -1,0 +1,22 @@
+#!/bin/bash
+
+# Set this to something useful
+export HOSTNAME=myhost
+
+#-----------------------------------------------------------------------------------------------------------------------
+
+# Shared definitions from https://github.com/coppit/shellkit. Install them if missing; after that, bashrc.common keeps
+# them up to date.
+_coppit=${XDG_DATA_HOME:-$HOME/.local/share}/coppit
+if [[ ! -f $_coppit/bashrc.common ]]; then
+  echo "Installing $_coppit ..." >&2
+  curl -fsSL --max-time 60 https://raw.githubusercontent.com/coppit/shellkit/main/install.sh | bash -s -- --update
+  [[ -f $_coppit/bashrc.common ]] || echo "WARNING: Could not install $_coppit" >&2
+fi
+
+[[ -f $_coppit/bashrc.common ]] && source "$_coppit/bashrc.common"
+unset _coppit
+
+#-----------------------------------------------------------------------------------------------------------------------
+
+# Add host-specific stuff here

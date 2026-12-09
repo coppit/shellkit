@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Script: mv_merge
+# Script: mergedirs
 # Description: Move files and directory trees into a destination directory,
 #              merging into folders that already exist there and NEVER
 #              overwriting a file that already exists. rclone does the work.
 #
 # Usage:
-#   mv_merge <source_1> [source_2 ...] <destination>
+#   mergedirs <source_1> [source_2 ...] <destination>
 #
 #   A source directory SRC ends up at <destination>/$(basename SRC), merged
 #   with whatever is already there. A source file ends up at
