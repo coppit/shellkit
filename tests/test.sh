@@ -171,7 +171,7 @@ test_fresh_install() {
   check "commands are executable" test -x "$dir/bin/lesspipe-sniff" -a -x "$dir/bin/mergedirs"
   check "~/.bashrc loads the setup" grep -q '^unset _shellkit' "$home/.bashrc"
   check "~/.bash_profile loads ~/.bashrc" grep -q bashrc "$home/.bash_profile"
-  check "vimrc is linked" test "$(readlink "$home/.config/vim/vimrc")" = "$dir/vim/vimrc"
+  check "vimrc is linked" test "$(readlink "$home/.config/vim/vimrc")" = "$dir/config/vim/vimrc"
 
   # A fresh stamp keeps the shell from updating from the real GitHub in the background
   mkdir -p "$home/.cache" && touch "$home/.cache/shellkit-updated"
@@ -181,7 +181,7 @@ test_fresh_install() {
   [[ -s $home/errors ]] && sed 's/^/    /' "$home/errors"
   check "functions are defined" grep -q '^functions: function function function function$' "$home/report"
   check "commands are on PATH" grep -qx "lesspipe-sniff: $dir/bin/lesspipe-sniff" "$home/report"
-  check "INPUTRC is the repo's" grep -qx "inputrc: $dir/readline/inputrc" "$home/report"
+  check "INPUTRC is the repo's" grep -qx "inputrc: $dir/config/readline/inputrc" "$home/report"
   check "prompt has the host name" grep -q "@${HOSTNAME%%.*}]" "$home/report"
 
   if command -v bat >/dev/null || command -v batcat >/dev/null; then

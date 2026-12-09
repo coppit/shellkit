@@ -45,14 +45,14 @@ export PYTHONPYCACHEPREFIX="${XDG_CACHE_HOME:-$HOME/.cache}/pycache"
 #export LESSOPEN='|lesspipe.sh %s'
 export LESSOPEN='|-lesspipe-sniff %s'
 export LESS='-iRMQe -x2'
-export BAT_CONFIG_PATH="$SHELLKIT_DIR/bat/config"
-export GLOW_STYLE="$SHELLKIT_DIR/glow/dark.json"   # glow's dark style without the left margin
+export BAT_CONFIG_PATH="$SHELLKIT_DIR/config/bat/config"
+export GLOW_STYLE="$SHELLKIT_DIR/config/glow/dark.json"   # glow's dark style without the left margin
 export GLOW_WIDTH=120
 
 # Keep tools' files in ~/.config, ~/.local/share, ~/.local/state and ~/.cache instead of dotfiles in $HOME. These are
 # plain variables, so they're harmless on hosts that lack the tool. The interactive section below creates the folders
 # for the ones that won't create their own.
-export INPUTRC="$SHELLKIT_DIR/readline/inputrc"                              # readline settings
+export INPUTRC="$SHELLKIT_DIR/config/readline/inputrc"                       # readline settings
 export LESSHISTFILE="${XDG_STATE_HOME:-$HOME/.local/state}/less/history"     # less search and command history
 export PYTHON_HISTORY="${XDG_STATE_HOME:-$HOME/.local/state}/python/history" # Python REPL history (Python 3.13+)
 export NPM_CONFIG_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/npm"                # npm package cache
