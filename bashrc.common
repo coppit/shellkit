@@ -27,7 +27,7 @@ path_prepend() {
 # Homebrew. Skipped when already set up by a parent shell.
 [[ -z $HOMEBREW_PREFIX && -x /opt/homebrew/bin/brew ]] && eval "$(/opt/homebrew/bin/brew shellenv)"
 
-path_prepend "$SHELLKIT_DIR/bin"
+path_prepend "$SHELLKIT_DIR/bin" ~/.local/bin
 
 # Use coreutils binaries without the "g" prefix on macOS
 if [[ -n $HOMEBREW_PREFIX && -d $HOMEBREW_PREFIX/opt/coreutils ]]; then
