@@ -37,6 +37,7 @@ set printheader=                     " Disable header in printed pages
 set formatoptions+=n                 " Recognize lists when formatting
 set formatlistpat=^\\s*[\\-\\+\\*•]\\+\\s\\+ " Support different kinds of bullets
 set shellslash
+set mouse=
 
 "-----------------------------------------------------------------------------------------------------------------------
 
