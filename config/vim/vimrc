@@ -103,6 +103,12 @@ behave xterm                            " set unix-like behaviors
 set bs=indent,eol,start                 " allow backspacing over everything in insert mode
 set whichwrap=b,s,l,h,<,>,[,]           " make cursor keys wrap the margin in command and edit modes
 
+" In the GUI, let mouse drags start Visual mode so copy works on the selection.
+" Terminal Vim keeps mouse= so the terminal's own select/copy works.
+if has("gui_running")
+  set mouse=a
+endif
+
 if has("gui_macvim")
   if has("gui_running")
     set guioptions-=T guifont=Menlo\ Regular:h14.00
