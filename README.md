@@ -77,7 +77,8 @@ curl -fsSL https://raw.githubusercontent.com/coppit/shellkit/main/install-tools.
 ## Host `.bashrc`
 
 [bashrc.template](bashrc.template) is what a new host gets. It loads the shared setup, and leaves a section at the end
-for host-specific settings.
+for host-specific settings. If the shared setup is missing and can't be downloaded, the shell still starts with the
+host-specific settings, and the next shell tries the download again.
 
 ## Commands
 

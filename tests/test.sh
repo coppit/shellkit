@@ -226,6 +226,27 @@ test_first_shell_installs() {
 
 #-----------------------------------------------------------------------------------------------------------------------
 
+# The same host while it can't reach GitHub: the host-specific settings, which may use path_prepend, still work
+test_first_shell_offline() {
+  local home tool
+  home=$(new_home offline)
+  { cat "$REPO/bashrc.template"; echo 'path_prepend ~/one ~/two'; } > "$home/.bashrc"
+
+  mkdir -p "$WORK/offline" || exit 1
+  for tool in curl wget; do
+    printf '#!/bin/sh\nexit 6\n' > "$WORK/offline/$tool"
+    chmod +x "$WORK/offline/$tool"
+  done
+
+  start_shell "$home" "$WORK/offline:$PATH"
+
+  check "offline shell only warns" \
+    test "$(sed 's/ .*//' "$home/errors" | tr '\n' ' ')" = "Installing WARNING: "
+  check "offline shell has path_prepend" grep -q '^functions: function' "$home/report"
+}
+
+#-----------------------------------------------------------------------------------------------------------------------
+
 # Installing over a ~/.bashrc from an older version of the setup keeps its host-specific settings, and rerunning
 # changes nothing
 test_old_bashrc() {
@@ -312,6 +333,7 @@ else
 fi
 
 test_first_shell_installs
+test_first_shell_offline
 test_old_bashrc
 test_other_bashrc
 test_commands
