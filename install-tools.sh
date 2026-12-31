@@ -51,12 +51,16 @@ say() { echo "install-tools: $*" >&2; }
 
 #-----------------------------------------------------------------------------------------------------------------------
 
-# Write URL to stdout
+# Write URL to stdout. GitHub's API allows few anonymous requests per IP address, and CI runners share theirs, so
+# requests to it use GITHUB_TOKEN if it's set. The token goes to no other host.
 download() {
+  local auth=()
+  [[ -n $GITHUB_TOKEN && $1 == https://api.github.com/* ]] && auth=(--header "Authorization: Bearer $GITHUB_TOKEN")
+
   if command -v curl >/dev/null; then
-    curl -fsSL --max-time 300 "$1"
+    curl -fsSL --max-time 300 "${auth[@]}" "$1"
   elif command -v wget >/dev/null; then
-    wget -qO- --timeout=300 "$1"
+    wget -qO- --timeout=300 "${auth[@]}" "$1"
   else
     say "Need curl or wget to download $1"
     return 1
@@ -117,7 +121,7 @@ use_brew_bash() {
 
 # install_from_release COMMAND REPO ASSET_REGEX: put COMMAND from the newest GitHub release of REPO in BIN_DIR
 install_from_release() {
-  local name=$1 repo=$2 pattern=$3 url tmp file
+  local name=$1 repo=$2 pattern=$3 release url tmp file
   local os arch rust_arch
 
   os=$(uname -s)
@@ -137,9 +141,11 @@ install_from_release() {
   pattern=${pattern//ARCH/$arch}
   pattern=${pattern//OS/$os}
 
-  url=$(download "https://api.github.com/repos/$repo/releases/latest" |
-        grep -o '"browser_download_url": *"[^"]*"' | sed 's/.*"\(https[^"]*\)"/\1/' | grep -E "/$pattern\$" |
-        head -n 1)
+  release=$(download "https://api.github.com/repos/$repo/releases/latest") ||
+    { say "Could not install $name: looking up the latest $repo release on GitHub failed"; return 1; }
+
+  url=$(grep -o '"browser_download_url": *"[^"]*"' <<< "$release" | sed 's/.*"\(https[^"]*\)"/\1/' |
+        grep -E "/$pattern\$" | head -n 1)
 
   if [[ -z $url ]]; then
     say "No $name download in the latest $repo release for $os $arch"
